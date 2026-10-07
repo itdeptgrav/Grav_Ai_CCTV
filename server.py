@@ -220,6 +220,27 @@ ORIGINAL_MAX_W   = _envint("CCTV_ORIGINAL_MAX_W", 0)              # 0 = keep the
 # 0 = full source size in the grid too. The fullscreen view always gets the source size.
 ORIGINAL_GRID_MAX_W = _envint("CCTV_ORIGINAL_GRID_MAX_W", 1280)
 
+# ── bandwidth (2026-10) ──────────────────────────────────────────────────────────
+# MEASURED 2026-10-07: the persistent pool alone pulled ~13 GB/day per NVR with nobody
+# watching, and Original grid tiles / remote viewers through the tunnel made up most of
+# the rest. Each setting below restores the previous behaviour when set as noted.
+#
+# Idle release: after this long without ANY viewer (live, audio or playback) the pool
+# lets every background stream go and starts none -- not even refresh visits -- until
+# the next viewer arrives (that camera then connects on demand, its cached frame shown
+# meanwhile). 0 = never (the pool runs around the clock as before).
+POOL_IDLE_S = _envfloat("CCTV_POOL_IDLE_S", 600.0)
+# Original in grid tiles. Off: Original is served to the fullscreen view only; a grid
+# tile asking for Original gets Standard. 1 = Original grid tiles as before.
+ORIGINAL_GRID = _envflag("CCTV_ORIGINAL_GRID", False)
+# Remote viewers (through the Cloudflare tunnel: requests carry Cf-Connecting-Ip /
+# Cf-Ray; a LAN browser connects directly and has neither): lower frame rates, and an
+# Original picture no wider than REMOTE_ORIGINAL_MAX_W while every fullscreen viewer of
+# that camera is remote. Set them to STREAM_FPS / ORIGINAL_FPS / 0 for the old behaviour.
+REMOTE_FPS            = max(1, _envint("CCTV_REMOTE_FPS", 4))
+REMOTE_ORIGINAL_FPS   = max(1, _envint("CCTV_REMOTE_ORIGINAL_FPS", 4))
+REMOTE_ORIGINAL_MAX_W = _envint("CCTV_REMOTE_ORIGINAL_MAX_W", 1280)
+
 # ── live-stream stability (FINAL_CCTV_STABILITY_REPORT.txt) ──────────────────────
 # Make-before-break for a quality switch: a worker whose last viewer left while the
 # SAME camera is being opened in the other quality keeps running (0 viewers) until
@@ -640,6 +661,7 @@ class CamStream:
         self.last_error = ""
         self.viewers  = 0
         self.viewers_full = 0         # ... of which single-camera (fullscreen) views
+        self.viewers_full_remote = 0  # ... of which through the tunnel (REMOTE_ORIGINAL_MAX_W)
         self.last_use = time.time()
         self.last_view_end = 0.0      # monotonic: last viewer left (0 = never viewed)
         # pool state (persistent mode)
@@ -721,12 +743,14 @@ class CamStream:
         prev, self._worker_done = self._worker_done, threading.Event()
         return self._gen, prev, self._worker_done
 
-    def add_viewer(self, full=False, fps=None):
+    def add_viewer(self, full=False, fps=None, remote=False):
         spawn = None
         with self._vlock:
             self.viewers += 1
             if full:
                 self.viewers_full += 1
+                if remote:
+                    self.viewers_full_remote += 1
             if self.original:
                 self._want_fps[fps or ORIGINAL_FPS] += 1
                 self.pub_fps = max(self._want_fps)
@@ -744,12 +768,14 @@ class CamStream:
         _POOL_WAKE.set()
         return n
 
-    def remove_viewer(self, full=False, fps=None):
+    def remove_viewer(self, full=False, fps=None, remote=False):
         with self._vlock:
             if self.viewers > 0:
                 self.viewers -= 1
             if full and self.viewers_full > 0:
                 self.viewers_full -= 1
+                if remote and self.viewers_full_remote > 0:
+                    self.viewers_full_remote -= 1
             if self.original:
                 k = fps or ORIGINAL_FPS
                 if self._want_fps[k] > 0:
@@ -1307,6 +1333,9 @@ class CamStream:
             max_w = ORIGINAL_MAX_W
             if ORIGINAL_GRID_MAX_W and self.viewers_full == 0:
                 max_w = min(max_w, ORIGINAL_GRID_MAX_W) if max_w else ORIGINAL_GRID_MAX_W
+            elif REMOTE_ORIGINAL_MAX_W and self.viewers_full > 0 and self.viewers_full_remote >= self.viewers_full:
+                # every fullscreen viewer is remote (tunnel): a smaller picture for the uplink
+                max_w = min(max_w, REMOTE_ORIGINAL_MAX_W) if max_w else REMOTE_ORIGINAL_MAX_W
             if max_w and src_w > max_w:
                 small = cv2.resize(frame, (max_w, round(src_h * max_w / src_w)),
                                    interpolation=cv2.INTER_AREA)
@@ -2333,6 +2362,8 @@ class PoolManager:
         self.last_swap = {k: 0.0 for k in NVRS}
         self.last_refresh = {k: 0.0 for k in NVRS}
         self.last_activity = {k: 0.0 for k in NVRS}   # last tick with a viewer on this NVR
+        self.last_viewer = float("-inf")              # last tick with a viewer ANYWHERE (idle release)
+        self.was_idle = None                          # last reported idle state (logged on change)
         self.block_until = {}                         # camera index -> monotonic
         self.dead_count = {}                          # camera index -> consecutive background failures
         self.promotions = 0
@@ -2381,10 +2412,25 @@ class PoolManager:
         now = time.monotonic()
         pos = {idx: p for p, idx in enumerate(SETTINGS.ordered_indices())}
         pending = False
+        # idle release: decided once per round for ALL NVRs (a viewer on one NVR keeps the
+        # whole pool awake -- people browse pages that mix NVRs)
+        if (any(w.viewers > 0 for w in STREAMS + ORIG_STREAMS + AUDIO)
+                or any(pb.running_workers(n) for n in NVRS)):
+            self.last_viewer = now
+        idle = self.idle(now)
+        if idle != self.was_idle:
+            self.was_idle = idle
+            self._note(f"pool IDLE: no viewer for {POOL_IDLE_S:.0f} s -- background streams released until the next viewer"
+                       if idle else "pool ACTIVE: a viewer is watching -- background streams allowed")
         for nvr in NVRS:
             pending = bool(self._tick_nvr(nvr, now, pos)) or pending
         self.ticks += 1
         return pending
+
+    def idle(self, now=None):
+        """True when nobody has watched anything for POOL_IDLE_S (0 = never idle)."""
+        now = time.monotonic() if now is None else now
+        return POOL_IDLE_S > 0 and now - self.last_viewer >= POOL_IDLE_S
 
     @staticmethod
     def _rank(s, now, pos):
@@ -2430,6 +2476,8 @@ class PoolManager:
             self.last_activity[nvr] = now
         # slots left for background streams
         budget = max(0, NVR_CAP[nvr] - len(viewed) - orig_need - len(aud_need) - len(pb_need))
+        if self.idle(now):
+            budget = 0                                 # idle release: no background stream, no refresh visit
         bg = [s for s in cams if s.viewers == 0 and s._bg and s._running]
         # Original workers with 0 viewers (quality-switch bridge / linger) hold slots too:
         # they are the first to go when a viewer needs one
@@ -2673,6 +2721,9 @@ def system_status():
                            "keyframeAdjustS": pb.KEYFRAME_ADJ_S, "pauseHoldS": pb.PAUSE_HOLD_S,
                            "graceS": pb.GRACE_S, "speeds": list(pb.SPEEDS)}}
     pool = {"enabled": PERSISTENT, "running": POOL.running, "ticks": POOL.ticks,
+            "idle": POOL.idle(), "idleReleaseS": POOL_IDLE_S,
+            "bandwidth": {"originalGrid": ORIGINAL_GRID, "remoteFps": REMOTE_FPS,
+                          "remoteOriginalFps": REMOTE_ORIGINAL_FPS, "remoteOriginalMaxWidth": REMOTE_ORIGINAL_MAX_W},
             "recentDecisions": list(POOL.events)[-15:]}
     return {"nvrs": nvrs, "cameras": cams, "config": config, "pool": pool, "playback": pb.MANAGER.status()}
 
@@ -2966,6 +3017,14 @@ class Handler(BaseHTTPRequestHandler):
             self._refuse(path, 403, "Only administrators can open this.")
             return None
         return pr
+
+    def _remote(self):
+        """A viewer reaching this server through the Cloudflare tunnel: cloudflared adds
+        these headers to every request it forwards; a LAN browser connects directly and
+        sends neither. (Only ever LOWERS what a viewer gets: a forged header costs the
+        sender quality, nothing else.)"""
+        h = self.headers
+        return bool(h.get("Cf-Connecting-Ip") or h.get("Cf-Ray"))
 
     def _may(self, pr, i, feature, path):
         """May this viewer use camera i for `feature`? Else 403 (never a hint that it exists)."""
@@ -3340,18 +3399,26 @@ class Handler(BaseHTTPRequestHandler):
             fps = STREAM_FPS
         # ?prio=full: the single-camera (fullscreen) view -- first in line for an NVR slot
         full = (query or {}).get("prio", [""])[0] == "full"
-        # ?quality=original: the camera's MAIN stream (default / anything else: Standard)
-        if (query or {}).get("quality", [""])[0] == "original":
+        remote = self._remote()
+        # ?quality=original: the camera's MAIN stream (default / anything else: Standard).
+        # Fullscreen only unless CCTV_ORIGINAL_GRID: a grid tile asking for it gets Standard.
+        if (query or {}).get("quality", [""])[0] == "original" and (full or ORIGINAL_GRID):
             try:
                 ofps = int((query or {}).get("fps", [ORIGINAL_FPS])[0])
             except (TypeError, ValueError):
                 ofps = ORIGINAL_FPS
-            return self._stream_original(i, max(1, min(ORIGINAL_FPS, ofps)), full, pr)
+            ofps = max(1, min(ORIGINAL_FPS, ofps))
+            if remote:
+                ofps = min(ofps, REMOTE_ORIGINAL_FPS)
+            return self._stream_original(i, ofps, full, pr, remote=remote)
         fps = max(1, min(STREAM_FPS, fps))
+        if remote:
+            fps = min(fps, REMOTE_FPS)
         cam = STREAMS[i]
         ORIG_STREAMS[i].hold_for_handoff()       # Original -> Standard: bridge until live
         n = cam.add_viewer(full=full)
-        ev(f"[{cam.label}] HTTP viewer connected (viewers {n - 1} -> {n}){' [fullscreen]' if full else ''}")
+        ev(f"[{cam.label}] HTTP viewer connected (viewers {n - 1} -> {n}){' [fullscreen]' if full else ''}"
+           f"{f' [remote, {fps} fps]' if remote else ''}")
         t_conn = time.monotonic()
         t_check = t_conn
         sent_live = False
@@ -3402,7 +3469,7 @@ class Handler(BaseHTTPRequestHandler):
                          b"\r\nX-Frame-State: " + state.encode() +
                          b"\r\n\r\n" + jpg + b"\r\n")
 
-    def _stream_original(self, i, fps, full, pr=None):
+    def _stream_original(self, i, fps, full, pr=None, remote=False):
         """MJPEG of camera i's MAIN stream (Original mode). One Original worker per
         camera, shared by every Original viewer. Until its first Original frame
         arrives, the viewer keeps seeing the camera's Standard picture with a small
@@ -3418,7 +3485,7 @@ class Handler(BaseHTTPRequestHandler):
         pr = pr or ca.OPEN_PRINCIPAL
         key = self._camera_key(i)
         std.hold_for_handoff()                   # Standard -> Original: bridge until live
-        n = orig.add_viewer(full=full, fps=fps)
+        n = orig.add_viewer(full=full, fps=fps, remote=remote)
         ev(f"[{orig.label}] HTTP viewer connected (viewers {n - 1} -> {n}){' [fullscreen]' if full else ''}")
         t_conn = time.monotonic()
         t_check = t_conn
@@ -3477,7 +3544,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:
-            n = orig.remove_viewer(full=full, fps=fps)
+            n = orig.remove_viewer(full=full, fps=fps, remote=remote)
             if fallback:
                 std.remove_viewer(full=full)
                 with orig._vlock:

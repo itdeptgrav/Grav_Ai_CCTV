@@ -24,6 +24,11 @@ import socket
 import tempfile
 import threading
 
+# Grid Original and an always-on pool: this file tests those mechanisms (the 2026-10 defaults --
+# fullscreen-only Original, idle release -- are covered by test_bandwidth.py, which imports this
+# harness with its own values).
+os.environ.setdefault("CCTV_ORIGINAL_GRID", "1")
+os.environ.setdefault("CCTV_POOL_IDLE_S", "0")
 os.environ.update({
     "CCTV_PERSISTENT": "1", "CCTV_PREFLIGHT": "1", "CCTV_NVR_MAX_CONN": "6",
     "CCTV_LOG_EVENTS": os.environ.get("QUALITY_TEST_LOG", "0"),
@@ -600,8 +605,8 @@ def test_pages():
     page, sp = server.PAGE, server.SETTINGS_PAGE
     check("grid: quality switch [Standard | Original] in the header + fullscreen bar",
           page.count("class=qseg") == 2 and "data-q=standard" in page and "data-q=original" in page)
-    check("grid: default Standard, remembered per browser only if chosen",
-          "let quality = 'standard'" in page and "localStorage.getItem(QKEY) === 'original'" in page)
+    check("grid: default Standard on every page load (the choice is not remembered)",
+          "let quality = 'standard'" in page and "localStorage.getItem(QKEY)" not in page)
     check("grid: Original URL = ?quality=original (Standard URL unchanged)",
           "'quality=original'" in page and "function streamUrl(i){ return '/stream/'+i+q +" in page)
     check("settings page previews stay Standard (no quality parameter)", "quality" not in sp)

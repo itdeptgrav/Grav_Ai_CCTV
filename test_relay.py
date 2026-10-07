@@ -28,6 +28,7 @@ os.environ["CCTV_LOG_EVENTS"] = os.environ.get("RELAY_TEST_LOG", "0")
 os.environ["CCTV_NVR_MAX_CONN"] = "6"
 os.environ["CCTV_SETTINGS_FILE"] = os.path.join(tempfile.mkdtemp(), "camera-settings.json")
 # fast pool timings for the test (production defaults are seconds/minutes)
+os.environ.setdefault("CCTV_POOL_IDLE_S", "0")   # the always-on pool is what this file tests
 os.environ.update({"CCTV_WARM_STEP_S": "0.05", "CCTV_WARM_CONCURRENCY": "2", "CCTV_MIN_BG_HOT_S": "0.3",
                    "CCTV_BG_SWAP_S": "0.2", "CCTV_DEAD_RETRY_S": "2", "CCTV_REFRESH_EVERY_S": "0",
                    "CCTV_IDLE_FPS": "1", "CCTV_STREAM_FPS": "8"})
