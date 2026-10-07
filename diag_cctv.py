@@ -3,7 +3,7 @@
 Subcommands (run with the CCTV server STOPPED so nothing competes for the NVRs):
 
     python diag_cctv.py env      host network position, NVR endpoints, IP-change check
-    python diag_cctv.py map      all 25 cameras: page, NVR, channel, masked RTSP URL + checks
+    python diag_cctv.py map      every camera: page, NVR, channel, masked RTSP URL + checks
     python diag_cctv.py rtsp     raw RTSP probe of every camera (exact NVR response codes,
                                  handshake / first-RTP / first-keyframe / GOP timings)
     python diag_cctv.py extra    raw probe of channels that are NOT mapped (missing cameras?)

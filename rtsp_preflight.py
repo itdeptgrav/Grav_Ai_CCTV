@@ -73,6 +73,25 @@ def authorization(chal, user, pw, method, uri):
     return h
 
 
+def identify(host, port, url, timeout=5.0):
+    """Who answers at host:port? One DESCRIBE WITHOUT credentials -- nothing that could
+    count toward an account lockout -> (realm, server) from its login challenge, or
+    (None, None) if nothing usable answered."""
+    pf = Preflight(host, port, "", "", url, timeout_s=timeout)
+    try:
+        pf.sock = socket.create_connection((pf.host, pf.port), timeout=min(3.0, timeout))
+        pf.sock.settimeout(0.25)
+        code, hdrs = pf._request(None, time.monotonic() + timeout)
+        if code != 401:
+            return None, None
+        chal = parse_challenge(hdrs.get("www-authenticate", ""))
+        return (chal[1].get("realm") if chal else None) or None, hdrs.get("server") or None
+    except OSError:
+        return None, None
+    finally:
+        pf.close()
+
+
 class Preflight:
     """One pre-flight for one camera. run() blocks at most `timeout_s`; call close()
     when done (after a successful run() the connection is kept open on purpose)."""
@@ -86,6 +105,9 @@ class Preflight:
         self.cseq = 0
         self.result, self.code, self.ms, self.detail = None, None, None, ""
         self.sdp = None                               # the DESCRIBE answer (audio detection)
+        # who sent the login challenge: its digest realm ("Login to <serial>" on these
+        # NVRs) and Server header -- tells a refused password from a different device
+        self.realm = self.server = None
 
     # -- public ------------------------------------------------------------
     def run(self):
@@ -105,6 +127,7 @@ class Preflight:
                 chal = parse_challenge(hdrs.get("www-authenticate", ""))
                 if not chal:
                     return self._done(ERROR, 401, t0, "NVR sent 401 without a usable challenge")
+                self.realm, self.server = chal[1].get("realm") or None, hdrs.get("server") or None
                 code, hdrs = self._request(chal, deadline)
                 if code is None:
                     return self._outcome_no_reply(hdrs, t0, "DESCRIBE")

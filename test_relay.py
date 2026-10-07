@@ -495,8 +495,14 @@ def test_refresh_visit_keeps_cache_fresh_without_breaking_cap():
     targets = [i for i in NVR2 + NVR1 if i not in DEAD and S[i].jpeg_bytes is None]
     check("some healthy cameras outside the pool have no cached frame yet", len(targets) >= 2, targets)
     server.REFRESH_EVERY_S, server.REFRESH_SWEEP_GAP_S, server.REFRESH_IDLE_S = 1.0, 0.2, 0.0
+    # visits go one camera at a time per NVR, each borrowing and returning a background
+    # slot (~2-3 s here), so the wait grows with the most cameras any one NVR has to
+    # visit (NVR1 gained 7 cameras on 6 Oct 2026: 13 to visit there)
+    most = max(sum(1 for i in targets if S[i].info["nvr"] == k) for k in server.NVRS)
+    t0 = time.time()
     try:
-        ok = wait(lambda: all(S[i].jpeg_bytes is not None for i in targets), 15.0)
+        ok = wait(lambda: all(S[i].jpeg_bytes is not None for i in targets), max(15.0, 5.0 * most))
+        print(f"      (refresh visits: {len(targets)} cameras, at most {most} on one NVR, {time.time() - t0:.1f} s)")
         check("refresh visits captured a cached frame of EVERY camera outside the pool", ok,
               [i for i in targets if S[i].jpeg_bytes is None])
     finally:

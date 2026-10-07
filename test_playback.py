@@ -149,6 +149,7 @@ class FakeDecoder:
 
 pb.new_decoder = FakeDecoder
 pb.new_key_decoder = FakeDecoder
+pb.new_smooth_decoder = FakeDecoder
 FAILS = []
 PEAK = {"nvr1": 0, "nvr2": 0}
 PB_PEAK = {"all": 0}
@@ -438,8 +439,8 @@ def test_fast_decoder_units():
         def close(self):
             self.closed = True
 
-    old = pb.new_decoder, pb.new_key_decoder
-    pb.new_decoder = pb.new_key_decoder = Rec
+    old = pb.new_decoder, pb.new_key_decoder, pb.new_smooth_decoder
+    pb.new_decoder = pb.new_key_decoder = pb.new_smooth_decoder = Rec
     try:
         d = pb.Decoders(lambda f, m: None, b"", "unit")
         d.push(b"a", (1, 1, True))
@@ -447,9 +448,31 @@ def test_fast_decoder_units():
         d.push(b"c", (3, 3, False))
         d.finish(0.1)
         d.close()
-        check("Decoders: 1x -> the continuous decoder, 2x/4x -> the key-frame decoder (made when first needed)",
+        check("Decoders: 1x -> the continuous decoder, 2x/4x fast scan -> the key-frame decoder (made when first needed)",
               len(made) == 2 and made[0].pushed == [b"a", b"c"] and made[1].pushed == [b"b"],
               [m.pushed for m in made])
+        made.clear()
+        d = pb.Decoders(lambda f, m: None, b"", "unit")
+        ok0 = d.push(b"cut", (1, 0, False), smooth=True)  # the old position's cut-off frame / a P-frame
+        ok1 = d.push(b"s1", (1, 1, True), smooth=True)
+        ok2 = d.push(b"s2", (1, 2, False), smooth=True)
+        check("smooth 2x/4x -> its own continuous decoder, made at the first KEY frame (the hardware decoder "
+              "shows nothing at all after a broken start), then every frame",
+              ok0 and ok1 and ok2 and len(made) == 2 and made[0].pushed == [] and made[1].pushed == [b"s1", b"s2"],
+              [m.pushed for m in made])
+        Rec.lag = pb.MAX_LAG_FRAMES + 1                   # behind, but catching up after opening is normal
+        caught = d.push(b"s2b", (1, 2, False), smooth=True)
+        Rec.lag = 4 * pb.MAX_LAG_FRAMES + 1               # the CPU cannot keep up with ~100 pictures/s
+        behind = d.push(b"s3", (1, 3, False), smooth=True)
+        check(f"... a little behind: fine for {pb.SMOOTH_CATCHUP_S:.0f} s; far behind -> push() says so and takes "
+              "nothing (the camera changes to the fast scan)",
+              caught is True and behind is False and made[1].pushed == [b"s1", b"s2", b"s2b"] and not made[0].pushed)
+        Rec.lag = 0
+        d.drop_smooth()
+        time.sleep(0.1)
+        check("... drop_smooth(): closed (nothing it holds is decoded on), a new one when needed again",
+              made[1].closed and d.smooth is None and d.push(b"s4", (2, 4, True), smooth=True) and len(made) == 3)
+        d.close()
         made.clear()
         d = pb.Decoders(lambda f, m: None, b"", "unit")
         Rec.lag = pb.MAX_LAG_FRAMES + 1                  # the CPU cannot keep up
@@ -463,7 +486,7 @@ def test_fast_decoder_units():
               and d.resyncs == 1, ([m.pushed for m in made], d.resyncs))
         d.close()
     finally:
-        pb.new_decoder, pb.new_key_decoder = old
+        pb.new_decoder, pb.new_key_decoder, pb.new_smooth_decoder = old
         Rec.lag = 0
 
 
@@ -784,15 +807,23 @@ def test_seek_pause_speed():
     time.sleep(3.0)
     fast = [(tm, t) for s, tm, t in truth_of("[Playback") if t >= ta + 0.5]
     rate = (fast[-1][0] - fast[0][0]) / 1000 / (fast[-1][1] - fast[0][1]) if len(fast) > 1 else 0
-    check(f"2x: PLAY with Scale 2.0; key frames only; footage advances {rate:.1f}x real time",
-          FAKE["nvr2"].play_log[n1:] and FAKE["nvr2"].play_log[n1]["scale"] == 2.0 and 1.6 <= rate <= 2.6
-          and len(fast) <= 5, (FAKE["nvr2"].play_log[n1:][:1], rate, len(fast)))
-    check("... no audio at 2x (the NVR sends none)", not [x for x in w.audio[na:] if x[0] >= ta + 1.0])
+    p = FAKE["nvr2"].play_log[n1:]
+    check(f"2x, one camera on the office network: SMOOTH -- PLAY with Speed 2.0 (never with Scale), every frame "
+          f"({len(fast)} in 2.5 s), footage advances {rate:.1f}x real time",
+          p and p[0]["speed"] == 2.0 and p[0]["scale"] == 1.0 and not p[0]["both"] and 1.6 <= rate <= 2.6
+          and len(fast) >= 60, (p[:1], rate, len(fast)))
+    check("... the tile says so (fast = smooth)", w.tile(0).get("fast") == "smooth", w.tile(0).get("fast"))
+    check("... no audio at 2x (sound is played at 1x only)", not [x for x in w.audio[na:] if x[0] >= ta + 1.0])
+    after = [(s, tm) for s, tm, t in truth_of("[Playback") if t >= ta + 0.5 and s is not None and tm is not None]
+    check("... the displayed time still follows the camera clock (<= 1 s)",
+          after and max(abs(s - tm) for s, tm in after) <= 1000, max((abs(s - tm) for s, tm in after), default=None))
     w.send({"op": "speed", "x": 4})
     time.sleep(2.2)
     fast = [(tm, t) for s, tm, t in truth_of("[Playback") if t >= time.monotonic() - 1.8]
     rate4 = (fast[-1][0] - fast[0][0]) / 1000 / (fast[-1][1] - fast[0][1]) if len(fast) > 1 else 0
-    check(f"4x: footage advances {rate4:.1f}x real time", 3.0 <= rate4 <= 5.5, rate4)
+    p = [x for x in FAKE["nvr2"].play_log[n1:] if x["speed"] == 4.0]
+    check(f"4x smooth: PLAY with Speed 4.0, every frame ({len(fast)} in 1.8 s), footage advances {rate4:.1f}x real time",
+          p and 3.0 <= rate4 <= 5.0 and len(fast) >= 80, (rate4, len(fast)))
     w.send({"op": "speed", "x": 1})
     w.send({"op": "speed", "x": 0.5})
     time.sleep(0.8)
@@ -1113,6 +1144,104 @@ def test_audio_speed_cycle():
     close_session(w, d["sid"])
 
 
+def test_fast_kinds():
+    """4x was choppy: the NVRs' Scale sends key frames only (~2 pictures/s). Their Speed
+    sends every frame faster (measured on both). Smooth goes to the cameras looked at,
+    within CCTV_PLAYBACK_SMOOTH_MAX_X, on the office network; the others play the fast
+    scan, labelled with why. Never Speed and Scale in one PLAY (the NVRs then play 1x)."""
+    code, d = search([HR, CORR], M(30), M(40))
+    w = PWs(d["sid"])
+    wait(lambda: all(w.tile(k).get("state") == "PLAYING" for k in (0, 1)), 8.0)
+    n2, n1 = len(FAKE["nvr2"].play_log), len(FAKE["nvr1"].play_log)
+    w.send({"op": "speed", "x": 4})
+    ok = wait(lambda: w.tile(0).get("fast") == "smooth" and w.tile(1).get("fast") == "scan", 5.0)
+    p2, p1 = FAKE["nvr2"].play_log[n2:], FAKE["nvr1"].play_log[n1:]
+    check(f"two cameras at 4x, room for one smooth (no hardware decoder: {pb.smooth_max_x()}x): the first smooth (Speed 4.0), "
+          "the second fast scan (Scale 4.0) labelled 'busy'",
+          ok and p2 and p2[-1]["speed"] == 4.0 and p1 and p1[-1]["scale"] == 4.0 and w.tile(1).get("fastWhy") == "busy",
+          (w.tile(0).get("fast"), w.tile(1).get("fast"), w.tile(1).get("fastWhy"), p2[-1:], p1[-1:]))
+    n1 = len(FAKE["nvr1"].play_log)
+    w.send({"op": "focus", "tile": 1})
+    ok = wait(lambda: w.tile(1).get("fast") == "smooth" and w.tile(0).get("fast") == "scan", 6.0)
+    check("enlarge the second camera: it becomes smooth (Speed 4.0), the hidden one fast scan ('hidden')",
+          ok and w.tile(0).get("fastWhy") == "hidden" and any(x["speed"] == 4.0 for x in FAKE["nvr1"].play_log[n1:]),
+          (w.tile(0).get("fast"), w.tile(0).get("fastWhy"), w.tile(1).get("fast")))
+    w.send({"op": "focus", "tile": -1})
+    time.sleep(2.5)
+    check("... back to the grid: the smooth camera stays smooth (no switching back and forth)",
+          w.tile(1).get("fast") == "smooth" and w.tile(0).get("fast") == "scan",
+          (w.tile(0).get("fast"), w.tile(1).get("fast")))
+    st = http("GET", "/api/playback/status")[1]
+    check("status: per camera speed / mode / why / pictures a second; smooth share used 4 of 4",
+          st.get("smooth", {}).get("usedX") == 4 and {x.get("mode") for x in st.get("workers", [])} == {"smooth", "scan"}
+          and all("fps" in x and "why" in x for x in st.get("workers", [])), st.get("smooth"))
+    close_session(w, d["sid"])
+
+    MODE["remote"] = True                                # the NVRs reached over the internet
+    pb._CAPS.clear()
+    try:
+        code, d = search([HR], M(30), M(40))
+        w = PWs(d["sid"])
+        wait(lambda: w.tile(0).get("state") == "PLAYING", 10.0)
+        n2 = len(FAKE["nvr2"].play_log)
+        w.send({"op": "speed", "x": 4})
+        ok = wait(lambda: w.tile(0).get("fast") == "scan", 5.0)
+        p2 = FAKE["nvr2"].play_log[n2:]
+        check("over the internet: 4x is the fast scan (Scale 4.0; a smooth camera needs ~14 Mbit/s), labelled 'remote'",
+              ok and w.tile(0).get("fastWhy") == "remote" and p2 and p2[-1]["scale"] == 4.0, (w.tile(0), p2[-1:]))
+        close_session(w, d["sid"])
+    finally:
+        MODE["remote"] = False
+        pb._CAPS.clear()
+
+    class Laggy(FakeDecoder):                            # a CPU that cannot decode ~100 pictures/s
+        def backlog(self):
+            return pb.MAX_LAG_FRAMES + 1 if self.frames > 20 else 0
+    pb.new_smooth_decoder = Laggy
+    try:
+        code, d = search([HR], M(30), M(40))
+        w = PWs(d["sid"])
+        wait(lambda: w.tile(0).get("state") == "PLAYING", 8.0)
+        n2 = len(FAKE["nvr2"].play_log)
+        w.send({"op": "speed", "x": 4})
+        ok = wait(lambda: w.tile(0).get("fast") == "scan" and w.tile(0).get("fastWhy") == "behind",
+                  pb.SMOOTH_CATCHUP_S + 6.0)
+        t1, f1 = time.monotonic(), len(w.frames)
+        more = wait(lambda: len(w.frames) > f1 + 2 and w.tile(0).get("state") == "PLAYING", 5.0)
+        p = FAKE["nvr2"].play_log[n2:]
+        check("smooth decoder falls behind: the camera changes to the fast scan by itself ('behind'): Speed 4.0, "
+              "then Scale 4.0, pictures go on",
+              ok and more and p and p[0]["speed"] == 4.0 and any(x["scale"] == 4.0 for x in p[1:]),
+              (w.tile(0).get("fast"), w.tile(0).get("fastWhy"), [(x["speed"], x["scale"]) for x in p]))
+        pb.new_smooth_decoder = FakeDecoder
+        w.send({"op": "speed", "x": 2})
+        ok = wait(lambda: w.tile(0).get("fast") == "smooth", 5.0)
+        check("... a new speed tries smooth again", ok, (w.tile(0).get("fast"), w.tile(0).get("fastWhy")))
+        close_session(w, d["sid"])
+    finally:
+        pb.new_smooth_decoder = FakeDecoder
+
+    FAKE["nvr2"].speed_overshoot = 1.6                   # the NVR sends 6.4x when asked for 4x
+    try:
+        code, d = search([HR], M(30), M(40))
+        w = PWs(d["sid"])
+        wait(lambda: w.tile(0).get("state") == "PLAYING", 8.0)
+        TRUTH.clear()
+        t0 = time.monotonic()
+        w.send({"op": "speed", "x": 4})
+        time.sleep(3.5)
+        win = [(tm, t) for s, tm, t in truth_of("[Playback") if t >= t0 + 1.0 and tm]
+        rate = (win[-1][0] - win[0][0]) / 1000 / (win[-1][1] - win[0][1]) if len(win) > 1 else 0
+        check(f"the NVR sends faster than asked (6.4x): read at the playback speed -- footage {rate:.2f}x real time "
+              f"(not reading holds the NVR back)", 3.5 <= rate <= 4.5, rate)
+        tms = sorted({tm for tm, _ in win})
+        gaps = max((b - a for a, b in zip(tms, tms[1:])), default=None)
+        check("... no frame lost meanwhile (one every 40 ms of footage)", gaps is not None and gaps <= 80, gaps)
+        close_session(w, d["sid"])
+    finally:
+        FAKE["nvr2"].speed_overshoot = 1.0
+
+
 def test_capacity():
     two_nvr2 = [IDX[("nvr2", c)] for c in (3, 4, 5)]
     code, d = search(two_nvr2, M(30), M(40))
@@ -1145,7 +1274,7 @@ def test_capacity():
 def test_select_all_paging():
     PB_PEAK["all"] = 0
     code, d = search(list(range(len(S))), M(45), M(55))
-    check("Select All: all 25 cameras searched in one request", code == 200 and len(d["tiles"]) == len(S), code)
+    check(f"Select All: all {len(S)} cameras searched in one request", code == 200 and len(d["tiles"]) == len(S), code)
     w = PWs(d["sid"])
     wait(lambda: len(pb.running_workers()) >= 2, 8.0)          # page 1 = NVR2 cameras: NVR2 limit 2
     time.sleep(1.0)
@@ -1292,9 +1421,19 @@ def test_pages():
     check("/playback: From/To date+time, presets, camera search, Select all / Clear, Search recordings",
           code == 200 and all(x in p for x in ("id=fromD", "id=fromT", "id=toD", "id=toT", "Last 15 min", "Today",
                                                   "id=camSearch", "Select all", "Clear", "Search recordings")))
-    check("... speeds come from the server (1x/2x/4x; no 0.5x anywhere), fast-play note",
-          "0.5×" not in p and "0.5x" not in p and "(CFG.speeds || [1, 2, 4])" in p
-          and "Fast playback may be less smooth" in p and pb.SPEEDS == (1, 2, 4))
+    check("... speeds come from the server (1x/2x/4x; no 0.5x anywhere); 2x/4x say what they show: smooth (every "
+          "frame) or 'fast scan — reduced frame rate' (with why), no sound above 1x",
+          "0.5×" not in p and "0.5x" not in p and "(CFG.speeds || [1, 2, 4])" in p and pb.SPEEDS == (1, 2, 4)
+          and all(x in p for x in ("fast scan — reduced frame rate", "Smooth · every frame", "id=speedNote",
+                                   "WHY[t.fastWhy]", "no sound above 1×")))
+    check("... a media player: the video first, the controls right under it (seek bar with the recorded parts and "
+          "the days, -10 s / play / +10 s, clock, speed, sound, full screen), per-camera controls on the picture",
+          all(x in p for x in ("class=screen", "class=controls", "id=ssegs", "id=backBtn", "id=fwdBtn", "id=fsBtn",
+                               "id=nowT", "class=pctl", "requestFullscreen", "function placeTicks", "mergeSegs("))
+          and p.index("id=grid") < p.index("id=strack") < p.index("id=recs"))
+    check("... a recording gap is explained, not shown as a failure (info style, previous / next recording)",
+          all(x in p for x in ("GAP: ['No recording here', 'info']", "did not record at this moment",
+                               "Previous recording (", "Next recording (")))
     check("... user messages: no recording / capacity / NVR unreachable / playback ended / seeking",
           all(x in p for x in ("No recording", "Capacity reached", "NVR unreachable", "Playback ended", "Seeking")))
     check("... names inserted with textContent (no innerHTML with camera names)",

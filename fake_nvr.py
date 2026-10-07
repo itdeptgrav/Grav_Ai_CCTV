@@ -77,7 +77,9 @@ class FakeNvr:
         self.gap_ends_session = False      # real NVR1 (fw 4.001): a playback session only covers the
                                            # recording up to the first gap (DESCRIBE counts that part;
                                            # PLAY past it -> 500 + close; at the gap BYE + close)
-        self.play_log = []                 # every playback PLAY: {"ch", "range", "scale"}
+        self.play_log = []                 # every playback PLAY: {"ch", "range", "scale", "speed", "both"}
+        self.speed_overshoot = 1.0         # Speed x: sent this much faster still (the real NVRs ran
+                                           # 4.1-4.6x at Speed 4, with a burst at the start)
         self.pb_active = 0                 # playback sessions streaming now
         self.pb_peak = 0
         self.pb_sessions = 0
@@ -287,7 +289,8 @@ class FakeNvr:
     # "Range: clock=<UTC>-" starts at the key frame at/before that time (2 s GOP from the
     # RECORDING's start -- so at the From time it is the key frame before the window, like
     # the real NVR) or at the next recording inside a gap; a time outside the window ->
-    # 500 + connection closed. Scale 2/4 = key frames only, no audio. Crossing a gap makes
+    # 500 + connection closed. Scale 2/4 = key frames only, no audio; Speed 2/4 = every
+    # frame and the audio, 2x/4x faster; both headers -> 1x (as measured). Crossing a gap makes
     # the RTP timestamp jump by the gap length. At endtime: RTCP BYE + close. Each video
     # frame carries its TRUE recorded time (b"FAKE" + ms) -- the camera's on-screen clock.
     IST = datetime.timedelta(minutes=330)
@@ -350,10 +353,14 @@ class FakeNvr:
         rng = hdrs.get("range", "")
         try:
             scale = float(hdrs.get("scale", "1") or 1)
+            speed = float(hdrs.get("speed", "1") or 1)
         except ValueError:
-            scale = 1.0
+            scale = speed = 1.0
         with self.lock:
-            self.play_log.append({"ch": pb["ch"], "range": rng, "scale": scale})
+            self.play_log.append({"ch": pb["ch"], "range": rng, "scale": scale, "speed": speed,
+                                  "both": "scale" in hdrs and "speed" in hdrs})
+        if "scale" in hdrs and "speed" in hdrs:
+            scale = speed = 1.0                   # like the real NVRs: Speed + Scale -> 1x
         m = re.match(r"clock=(\d{8}T\d{6})Z-", rng)
         with pb["lock"]:                          # not while the stream thread is mid-frame
             if m:
@@ -368,7 +375,7 @@ class FakeNvr:
             elif pb["pos"] is None:
                 pb["pos"] = self._pb_locate(pb, pb["a"])
                 pb["range"] = "npt=0.000000-"
-            pb["scale"] = scale
+            pb["scale"], pb["speed"] = scale, speed
             info = f"url=trackID=0;seq={pb['vseq']};rtptime={pb['vts']}"
             if self.audio.get(pb["ch"]):
                 info += f",url=trackID=1;seq={pb['aseq']};rtptime={pb['ats']}"
@@ -440,7 +447,8 @@ class FakeNvr:
                         pb["pos"] = pos + datetime.timedelta(milliseconds=40)
                         pb["vts"] += 3600
                         pb["ats"] += 320
-                        pause_s = 0.04
+                        sp = pb.get("speed", 1.0)                  # Speed 2 / 4: every frame, faster
+                        pause_s = 0.04 / (sp * self.speed_overshoot if sp != 1 else 1.0)
                     else:                                          # fast: key frames only, no audio
                         if not key:
                             k = seg[0] + datetime.timedelta(seconds=(int((pos - seg[0]).total_seconds() // 2) + 1) * 2)

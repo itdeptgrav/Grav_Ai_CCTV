@@ -90,6 +90,27 @@ OUT_SINGLE     = (_envint("CCTV_PLAYBACK_SINGLE_WIDTH", 1280), _envfloat("CCTV_P
 # (one camera: 1280 px / 12 per s measured ~1.55 cores, 1600 px / 15 per s ~2.4 cores)
 JPEG_QUALITY   = _envint("CCTV_PLAYBACK_JPEG_QUALITY", 75)
 SPEEDS         = (1, 2, 4)                # 0.5x is NOT offered: the NVR stops after one frame
+# 2x / 4x come in two kinds (both NVRs, measured): "fast scan" (RTSP Scale) -- the NVR
+# sends KEY FRAMES only, one per 2 s of footage: ~2 pictures a second at 4x, no sound
+# (the choppy 4x) -- and "smooth" (RTSP Speed) -- EVERY frame, delivered at 2x / 4x
+# (~50 / ~100 frames a second, ~14 Mbit/s per camera at 4x, sound included). Smooth
+# frames are all decoded -- by the graphics hardware when there is one (dev laptop, one
+# camera at 4x: 100 decoded + 12 shown a second, 1.3 CPU cores; two cameras 3.2 cores)
+# else in software (2.8 cores per camera, at its limit) -- and 10-12 a second are shown.
+# Smooth needs the office network (over the internet: fast scan) and is shared out:
+# smooth_max_x() "x" at once over all viewers (CCTV_PLAYBACK_SMOOTH_MAX_X; 0 = automatic:
+# 8 = two cameras at 4x once the hardware decoder is seen working, else 4 = one), the
+# cameras looked at first (one shown alone or enlarged, then grid order). Other cameras
+# play fast scan (labelled so); a smooth camera whose decoder falls behind changes to
+# fast scan by itself. Never Speed AND Scale in one PLAY: the NVRs then play 1x.
+SMOOTH_FAST    = _envint("CCTV_PLAYBACK_SMOOTH_FAST", 1) == 1
+SMOOTH_MAX_X   = max(0, _envint("CCTV_PLAYBACK_SMOOTH_MAX_X", 0))
+SMOOTH_HW      = _envint("CCTV_PLAYBACK_SMOOTH_HW", 1) == 1
+HW_DECODE      = {"ok": None}             # the hardware decoder opened and is used: True / False / None (not tried)
+# A smooth stream is read at exactly its speed: when it is this far ahead (footage
+# seconds) the worker stops reading for a moment and TCP holds the NVR back (both NVRs:
+# no data lost, measured). Without it the NVRs run ~4.1-4.6x and start with a burst.
+SMOOTH_LEAD_S  = 0.5
 KEY_BASE       = 3000                     # NVR slot key of a playback worker = 3000 + n
 PRIO_PLAYBACK  = 70                       # below every WATCHED live video (80-100), above audio
 SEARCH_PER_NVR = 3
@@ -115,6 +136,13 @@ HOOK = SimpleNamespace(
 def configure(**kw):
     for k, v in kw.items():
         setattr(HOOK, k, v)
+
+
+def smooth_max_x():
+    """Total speed played smooth at once (see SMOOTH_FAST)."""
+    if SMOOTH_MAX_X > 0:
+        return SMOOTH_MAX_X
+    return 8 if HW_DECODE["ok"] else 4
 
 
 def per_nvr_max(nvr):
@@ -211,9 +239,10 @@ class CvDecoder:
     for every decoded picture with the meta of its access unit (no B-frames: decode
     order = output order). want(meta) is asked first: a picture that will not be shown
     (frame-rate limit) is decoded but not converted to BGR -- that conversion is a third
-    of the CPU and single-threaded -- and on_frame gets None for it."""
+    of the CPU and single-threaded -- and on_frame gets None for it.
+    hw: decode on the graphics hardware when there is one (else in software, by itself)."""
 
-    def __init__(self, on_frame, params=b"", label="", want=None):
+    def __init__(self, on_frame, params=b"", label="", want=None, hw=False):
         self.on_frame, self.params, self.label, self.want = on_frame, params, label, want
         self.feed = Feed()
         self.fifo = collections.deque()
@@ -221,6 +250,8 @@ class CvDecoder:
         self.flush = False                   # end of the recording: convert every picture left
         self.error = None
         self.frames = 0
+        self.hw = hw
+        self.hw_used = None                  # the hardware decoder is in use (None: not open yet)
         self._thread = None
 
     def push(self, au, meta):
@@ -235,13 +266,28 @@ class CvDecoder:
         """Pictures pushed but not decoded yet (FFmpeg's frame threads hold a few)."""
         return len(self.fifo)
 
+    def dead(self):
+        """The decoding thread ended by itself (the stream could not be opened / decoded)."""
+        t = self._thread
+        return t is not None and not t.is_alive() and not self.closed
+
     def _run(self):
         cap = None
         try:
-            cap = cv2.VideoCapture(self.feed, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, DECODE_THREADS])
+            opts = [cv2.CAP_PROP_N_THREADS, DECODE_THREADS]
+            hw_prop = getattr(cv2, "CAP_PROP_HW_ACCELERATION", None)
+            if self.hw and hw_prop is not None:
+                opts += [hw_prop, getattr(cv2, "VIDEO_ACCELERATION_ANY", 1)]
+            cap = cv2.VideoCapture(self.feed, cv2.CAP_FFMPEG, opts)
             if not cap.isOpened():
                 self.error = "decoder could not open the stream"
                 return
+            if self.hw:
+                self.hw_used = hw_prop is not None and int(cap.get(hw_prop) or 0) > 0
+                if HW_DECODE["ok"] != self.hw_used:
+                    HW_DECODE["ok"] = self.hw_used
+                    HOOK.ev("[PLAYBACK] smooth 2x / 4x decoding: " + ("graphics hardware" if self.hw_used else
+                            "software (no hardware decoder here)"))
             while not self.closed:
                 if not cap.grab():
                     break
@@ -256,7 +302,7 @@ class CvDecoder:
                 except Exception as e:                   # never let delivery kill decoding
                     self.error = f"frame delivery: {e!r}"
         except Exception as e:
-            self.error = f"decoder: {type(e).__name__}"
+            self.error = f"decoder: {type(e).__name__}: {str(e)[:120]}"
         finally:
             if cap is not None:
                 try:
@@ -357,30 +403,96 @@ def new_decoder(on_frame, params=b"", label="", want=None):
 
 
 def new_key_decoder(on_frame, params=b"", label=""):
-    """Factory for 2x / 4x (tests replace it too)."""
+    """Factory for the 2x / 4x fast scan (tests replace it too)."""
     return KeyDecoder(on_frame, params, label)
+
+
+def new_smooth_decoder(on_frame, params=b"", label="", want=None):
+    """Factory for smooth 2x / 4x: every frame, on the graphics hardware when there is
+    one (tests replace it too)."""
+    return CvDecoder(on_frame, params, label, want, hw=SMOOTH_HW)
+
+
+def _backlog(d):
+    return getattr(d, "backlog", lambda: 0)() if d is not None else 0
+
+
+SMOOTH_CATCHUP_S = 3.0          # a smooth decoder may be behind this long (it catches up after opening)
 
 
 class Decoders:
     """The decoders of one NVR session: continuous at 1x (P-frames need the frames
-    before them), key frame by key frame at 2x / 4x (created when first needed).
-    When the CPU cannot keep up and the 1x decoder falls more than MAX_LAG_FRAMES
-    behind, it is replaced at the next key frame: the picture skips ahead instead of
-    running later and later (and the unread stream piling up in memory)."""
+    before them), key frame by key frame for the 2x / 4x fast scan, continuous for
+    smooth 2x / 4x (its own decoder, the hardware one when there is one); the fast ones
+    are created when first needed. When the CPU cannot keep up and the 1x decoder falls
+    more than MAX_LAG_FRAMES behind, it is replaced at the next key frame: the picture
+    skips ahead instead of running later and later (and the unread stream piling up in
+    memory). A smooth decoder that falls behind is reported instead (push() -> False):
+    the camera changes to the fast scan."""
 
     def __init__(self, on_frame, params=b"", label="", want=None):
         self._args = (on_frame, params, label)
         self._want = want
         self.normal = new_decoder(on_frame, params, label, want)
+        self.smooth = None
         self.fast = None
         self.resyncs = 0
+        self._over_since = None              # the smooth decoder has been behind since (monotonic)
 
     def backlog(self):
-        return getattr(self.normal, "backlog", lambda: 0)()
+        return max(_backlog(self.normal), _backlog(self.smooth))
 
-    def push(self, au, meta, fast=False):
+    def hardware(self):
+        """The smooth decoder runs on the graphics hardware: True / False / None (none open)."""
+        return getattr(self.smooth, "hw_used", None) if self.smooth is not None else None
+
+    def smooth_state(self):
+        """Why the smooth decoder is behind (log text)."""
+        d = self.smooth
+        if d is None:
+            return "no decoder"
+        if getattr(d, "dead", lambda: False)():
+            return f"its decoder stopped: {getattr(d, 'error', None) or 'ended'}"
+        return f"{_backlog(d)} pictures waiting, {getattr(d, 'frames', '?')} decoded"
+
+    def drop_smooth(self):
+        """The smooth decoder is not needed any more: closed (what it holds is not decoded on)."""
+        d, self.smooth, self._over_since = self.smooth, None, None
+        if d is not None:
+            threading.Thread(target=d.close, daemon=True).start()
+
+    def _smooth_behind(self):
+        """The smooth decoder cannot keep up: its thread ended, more than 4 x
+        MAX_LAG_FRAMES pictures wait, or more than MAX_LAG_FRAMES (3x before its first
+        picture: opening takes ~1 s at 100 pictures/s) for longer than SMOOTH_CATCHUP_S."""
+        d = self.smooth
+        if getattr(d, "dead", lambda: False)():
+            return True
+        n = _backlog(d)
+        if n > 4 * MAX_LAG_FRAMES:
+            return True
+        if n <= (MAX_LAG_FRAMES if getattr(d, "frames", 1) else 3 * MAX_LAG_FRAMES):
+            self._over_since = None
+            return False
+        now = time.monotonic()
+        if self._over_since is None:
+            self._over_since = now
+        return now - self._over_since >= SMOOTH_CATCHUP_S
+
+    def push(self, au, meta, fast=False, smooth=False):
+        """-> False when the smooth decoder is behind (the access unit was not taken)."""
+        if smooth:
+            if self.smooth is None:
+                if not (meta and meta[2]):
+                    return True                   # a new smooth decoder starts at a key frame (the
+                self.smooth = new_smooth_decoder(*self._args, self._want)   # hardware one shows
+                self._over_since = None           # nothing at all after a broken start)
+            if self._smooth_behind():
+                return False
+            self.smooth.push(au, meta)
+            return True
         if not fast:
-            if meta and meta[2] and self.backlog() > MAX_LAG_FRAMES:
+            if meta and meta[2] and _backlog(self.normal) > MAX_LAG_FRAMES:
                 old, self.normal = self.normal, new_decoder(*self._args, self._want)
                 self.resyncs += 1
                 if self.resyncs == 1 or self.resyncs % 10 == 0:
@@ -388,19 +500,20 @@ class Decoders:
                             f"next key frame ({self.resyncs} so far; CPU too busy for this many playbacks)")
                 threading.Thread(target=old.close, daemon=True).start()
             self.normal.push(au, meta)
-            return
+            return True
         if self.fast is None:
             self.fast = new_key_decoder(*self._args)
         self.fast.push(au, meta)
+        return True
 
     def finish(self, timeout=3.0):
-        for d in (self.normal, self.fast):
+        for d in (self.normal, self.smooth, self.fast):
             fin = getattr(d, "finish", None)
             if fin is not None:
                 fin(timeout)
 
     def close(self):
-        for d in (self.normal, self.fast):
+        for d in (self.normal, self.smooth, self.fast):
             if d is not None:
                 d.close()
 
@@ -411,6 +524,41 @@ def encode_jpeg(frame, width):
         frame = cv2.resize(frame, (width, max(2, int(h * width / w) // 2 * 2)), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
     return bytes(buf) if ok else None
+
+
+class Encoder:
+    """Smooth 2x / 4x: resize + JPEG off the decoder thread, which must keep decoding
+    ~100 pictures a second (measured: 113-181 decoded/s with this split, 86-138 without).
+    Newest picture only: one still waiting is replaced, never queued behind."""
+
+    def __init__(self, emit, label=""):
+        self.emit = emit
+        self._job, self._closed = None, False
+        self._cv = threading.Condition()
+        self._thread = threading.Thread(target=self._run, name=f"pbenc {label}", daemon=True)
+        self._thread.start()
+
+    def put(self, *job):
+        with self._cv:
+            self._job = job
+            self._cv.notify()
+
+    def _run(self):
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._job is not None or self._closed)
+                if self._closed:
+                    return
+                job, self._job = self._job, None
+            try:
+                self.emit(*job)
+            except Exception:                            # never let one picture end the encoder
+                pass
+
+    def close(self):
+        with self._cv:
+            self._closed = True
+            self._cv.notify()
 
 
 # ── availability search ─────────────────────────────────────────────────────────
@@ -751,6 +899,33 @@ class Reopen(Exception):
         self.t, self.refused = t, refused
 
 
+def smooth_plan():
+    """The playing cameras that get smooth 2x / 4x: smooth_max_x() "x" in total, the
+    cameras people look at first -- one shown alone or enlarged, then older sessions,
+    then the ones already smooth (no switching back and forth), then grid order. Cameras
+    hidden behind an enlarged one, waiting in a recording gap, or whose decoder could not
+    keep up are not in it. -> set of workers."""
+    if not SMOOTH_FAST or HOOK.remote():
+        return set()
+    cands = []
+    for w in running_workers():
+        s = w.session
+        if s.closed or s.speed == 1 or w._smooth_off or w.tile.id not in s.visible or w.state in ("GAP", "ENDED"):
+            continue
+        if s.output_for(w.tile)[0] is None:
+            continue
+        alone = s.focus == w.tile.id or len(s.visible) == 1
+        seg = w._seg
+        cands.append((0 if alone else 1, s.created, 0 if seg and seg["smooth"] else 1, s.visible.index(w.tile.id), w))
+    cands.sort(key=lambda c: c[:4])
+    left, plan = smooth_max_x(), set()
+    for *_, w in cands:
+        if w.session.speed <= left:
+            plan.add(w)
+            left -= w.session.speed
+    return plan
+
+
 class PlaybackWorker:
     """Plays ONE camera's recording for one session tile. Attribute / method names
     match the live workers where the server's slot table and pool read them."""
@@ -794,10 +969,19 @@ class PlaybackWorker:
         self._seg = None
         self._epoch = 0
         self._last_out = 0.0
+        self._next_out = self._next_epoch = None     # footage time (ms) of the next picture to show
         self._dec = None                     # the current Decoders (diagnostics)
         self._speed_now = 1
         self._held = []
         self.ended = False
+        # 2x / 4x: "smooth" (every frame) or "scan" (key frames) + why scan: remote / busy /
+        # behind / hidden / off (smooth_plan)
+        self.fast_mode, self.fast_why = None, None
+        self._smooth_off = None              # "behind": the smooth decoder could not keep up (until the speed changes)
+        self._refast_due = None              # "plan" / "behind": smooth <-> fast scan at the next packet loop
+        self._enc = None                     # smooth: the Encoder (made when first needed)
+        self.aus_in = 0                      # access units received (pictures from the NVR)
+        self._rate = collections.deque(maxlen=7)    # (t, aus_in, decoded, sent) every 0.5 s: ~3 s window
         self.t_started = time.monotonic()
         with _REG_LOCK:
             WORKERS[self.slot_key] = self
@@ -992,6 +1176,9 @@ class PlaybackWorker:
             with self._vlock:
                 if gen == self._gen:
                     self._running = False
+                enc, self._enc = self._enc, None
+            if enc is not None:
+                enc.close()
             self._trans("OFF", why.split(" ")[0], why)
             done.set()
             HOOK.pool_wake()
@@ -1092,6 +1279,7 @@ class PlaybackWorker:
                 if op == "speed":
                     speed = kw["x"]
                     self.seq = kw.get("seq", self.seq)
+                    self._smooth_off = None
         return None
 
     def _wait_resume(self, gen):
@@ -1142,15 +1330,26 @@ class PlaybackWorker:
             raise Reopen(t)                               # outside this NVR session: open the one there
         if where[1] is not None and where[1][0] > s.a:
             anchor = max(anchor, where[1][0])             # never before a recording's real start
+        mode, why = self._fast_mode(speed)
+        if (mode, why) != (self.fast_mode, self.fast_why) and mode:
+            HOOK.ev(f"[{self.label}] {speed}x: " + ("smooth (every frame)" if mode == "smooth" else
+                                                   f"fast scan (key frames only: {why})"))
+        self.fast_mode, self.fast_why = mode, why
+        smooth = mode == "smooth"
+        if not smooth and self._dec is not None:
+            self._dec.drop_smooth()                       # (stops decoding what it still holds)
         self._epoch += 1                                  # (the From time is only a cut: the NVR
         self._seg = {"epoch": self._epoch, "t0": anchor,  #  starts at the key frame before it)
-                     "ts0": None, "last": None, "ats0": None, "speed": speed, "skew": 0.0, "frame_s": 0.04}
+                     "ts0": None, "last": None, "ats0": None, "speed": speed, "skew": 0.0, "frame_s": 0.04,
+                     "smooth": smooth, "wall0": None, "rec0": None, "rec_last": None}
         self._held = []
         if sess.playing:
             sess.pause()
             sess.playing = False
+        if getattr(sess, "depack", None) is not None:
+            sess.depack.reset()                           # the old position's cut-off frame is not shown
         try:
-            sess.play(t, speed)
+            sess.play(t, speed, smooth=smooth)
         except ra.RtspError as e:                         # NVR1: past its session's first gap
             if e.code in ("PLAY_FAILED", "STREAM_CLOSED") and getattr(sess, "window_start", None) != \
                     t.replace(microsecond=0):             # (500 + connection closed): new session
@@ -1159,8 +1358,51 @@ class PlaybackWorker:
             raise
         sess.playing = True
         self._set("SEEKING" if self.frame_seq else "OPENING", "Seeking..." if self.frame_seq else "Opening playback...")
-        self._trans("SEEK", "PLAY_CLOCK", f"{pt.fmt_local(t)} (clock={pt.rtsp_clock(t)}) speed {speed}x")
+        self._trans("SEEK", "PLAY_CLOCK", f"{pt.fmt_local(t)} (clock={pt.rtsp_clock(t)}) speed {speed}x"
+                    + (f" {mode}" if mode else ""))
         return True
+
+    def _fast_mode(self, speed):
+        """-> (mode, why) for this camera's next PLAY: (None, None) at 1x, ("smooth", None)
+        or ("scan", why) at 2x / 4x -- why: off / remote / behind / hidden / busy."""
+        if speed == 1:
+            return None, None
+        if not SMOOTH_FAST:
+            return "scan", "off"
+        if HOOK.remote():
+            return "scan", "remote"
+        if self._smooth_off:
+            return "scan", self._smooth_off
+        if self in smooth_plan():
+            return "smooth", None
+        s = self.session
+        hidden = self.tile.id not in s.visible or s.output_for(self.tile)[0] is None
+        return "scan", "hidden" if hidden else "busy"
+
+    def _pace(self, now):
+        """Smooth 2x / 4x: seconds to wait before reading on, so the footage runs at exactly
+        its speed (reading less holds the NVR back -- TCP flow control); 0 = read now."""
+        seg = self._seg
+        if not seg or not seg["smooth"] or seg["wall0"] is None:
+            return 0.0
+        due = seg["rec0"] + (now - seg["wall0"]) * 1000.0 * seg["speed"]
+        ahead = (seg["rec_last"] - due) / 1000.0 - SMOOTH_LEAD_S
+        return min(0.05, ahead / seg["speed"]) if ahead > 0 else 0.0
+
+    def _note_rate(self, now):
+        r = self._rate
+        if not r or now - r[-1][0] >= 0.5:
+            r.append((now, self.aus_in, self.frames_decoded, self.frames_sent))
+
+    def rates(self):
+        """Pictures a second over the last ~3 s: from the NVR, decoded, sent to the page."""
+        r = list(self._rate)
+        if len(r) < 2 or not self._running:
+            return None
+        (t0, a0, d0, s0), (t1, a1, d1, s1) = r[0], r[-1]
+        dt = t1 - t0
+        return {"in": round((a1 - a0) / dt, 1), "decoded": round((d1 - d0) / dt, 1),
+                "sent": round((s1 - s0) / dt, 1)} if dt > 0 else None
 
     def _stream(self, gen, sess, dec, pos, speed, paused):
         """Play until stopped / ended / released. -> None (done) or (why, pos, speed, paused).
@@ -1231,16 +1473,19 @@ class PlaybackWorker:
                         elif self._seg is None:
                             waiting_gap = not self._position(gen, sess, pos, speed)
                         else:
-                            sess.play(None, self._seg["speed"])
+                            self._seg["wall0"] = None         # smooth: its schedule starts again here
+                            sess.play(None, self._seg["speed"], smooth=self._seg["smooth"])
                             sess.playing = True
                             self._set("PLAYING", "")
                 elif op in ("seek", "speed", "gap_start"):
                     if op == "speed":
                         speed, pos = kw["x"], cur()
                         self._speed_now = speed
+                        self._smooth_off = None            # a new speed: smooth may work again
                     else:
                         pos = kw["t"]
                     self._held, self.hold_until_ms = [], None
+                    self._refast_due = None
                     if paused:
                         self._seg = None                  # positioned when playback resumes
                         waiting_gap = False
@@ -1253,20 +1498,37 @@ class PlaybackWorker:
                 elif op == "gap_resume" and self.state == "GAP_WAIT":
                     held, self._held = self._held, []
                     self.hold_until_ms = None
+                    smooth = bool(self._seg and self._seg["smooth"])
                     for au, meta in held:
-                        dec.push(au, meta)
-                    sess.play(None, speed)
+                        dec.push(au, meta, smooth=smooth)
+                    if self._seg is not None:
+                        self._seg["wall0"] = None
+                    sess.play(None, speed, smooth=smooth)
                     sess.playing = True
                     self.last_packet = time.monotonic()
                     self._set("PLAYING", "")
+            if self._refast_due and not paused and not waiting_gap and \
+                    (self._refast_due == "behind" or self.state == "PLAYING"):
+                # smooth <-> fast scan (smooth_plan changed, or the smooth decoder fell behind):
+                # on from where the timeline is, same speed, the timeline does not wait
+                self._refast_due = None
+                pos = pt.from_ms(self.session.pos_ms())
+                waiting_gap = not self._position(gen, sess, pos, speed)
+                self.last_packet = time.monotonic()
             st.update(waiting_gap=waiting_gap, pos=pos, paused=paused, speed=speed)
             now = time.monotonic()
+            self._note_rate(now)
             if now - t_ka >= 20.0:
                 sess.keepalive()
                 t_ka = now
             if paused and now - t_pause >= PAUSE_HOLD_S:
                 return "RELEASED", cur(), speed, True
             active = not paused and not waiting_gap and self.state != "GAP_WAIT"
+            pace = self._pace(now) if active else 0.0
+            if pace > 0:                                  # smooth: ahead of its 2x / 4x schedule
+                self._cmd_ev.wait(pace)
+                self._cmd_ev.clear()
+                continue
             item = sess.next_packet(0.2 if active else 0.1)   # (connection closed -> _stream_loop)
             if item is None:
                 if active and time.monotonic() - self.last_packet > STALL_S:
@@ -1286,12 +1548,14 @@ class PlaybackWorker:
         seg = self._seg
         if seg is None:
             return
+        self.aus_in += 1
+        every = seg["speed"] == 1 or seg["smooth"]       # every frame arrives (not the fast scan)
         if seg["ts0"] is None:
             seg["ts0"] = seg["last"] = ts
         raw = (ts - seg["last"]) & 0xFFFFFFFF
         step = (raw - (1 << 32) if raw >= 1 << 31 else raw) / 90000.0   # signed: both NVRs step
         seg["last"] = ts                                                 # BACK ~1 s just before the To time
-        if seg["speed"] == 1:
+        if every:                                        # (RTP time = footage time, also at Speed 4)
             if 0 < step <= 0.2:
                 seg["frame_s"] = step                     # the normal frame interval
             elif 0.2 < step <= GAP_MIN_S:
@@ -1303,12 +1567,16 @@ class PlaybackWorker:
         d = d - (1 << 32) if d >= 1 << 31 else d
         rec = seg["t0"] + datetime.timedelta(seconds=d / 90000.0 - seg["skew"])
         rec_ms = pt.to_ms(rec)
-        jumped = step > (GAP_MIN_S if seg["speed"] == 1 else 5.0)
+        jumped = step > (GAP_MIN_S if every else 5.0)
         if jumped:
             HOOK.ev(f"[{self.label}] RTP clock jumped {step:.1f} s -> {pt.fmt_local(rec)}")
             if rec_ms >= pt.to_ms(self.session.b) - 500:
                 return                                    # past the To time: the NVR's end follows
-        if jumped and seg["speed"] == 1 and self.session.others_playing(self):
+        if seg["smooth"]:
+            if seg["wall0"] is None or jumped:            # its 2x / 4x schedule (re)starts here
+                seg["wall0"], seg["rec0"] = time.monotonic(), rec_ms
+            seg["rec_last"] = rec_ms
+        if jumped and every and self.session.others_playing(self):
             # crossed a recording gap while other cameras play: wait for the timeline
             if self.state != "GAP_WAIT":
                 sess.pause()
@@ -1323,7 +1591,13 @@ class PlaybackWorker:
             return
         if jumped:
             self.session.note(self, "Recording gap skipped")
-        dec.push(au, (seg["epoch"], rec_ms, key), fast=seg["speed"] != 1)
+        if not dec.push(au, (seg["epoch"], rec_ms, key), fast=not every, smooth=seg["smooth"]) \
+                and not self._smooth_off:
+            # the smooth decoder cannot keep up (CPU busy): this camera changes to the fast
+            # scan for this speed instead of falling further behind
+            self._smooth_off, self._refast_due = "behind", "behind"
+            HOOK.ev(f"[{self.label}] smooth {seg['speed']}x: the decoder fell behind "
+                    f"({dec.smooth_state()}) -> fast scan (key frames only)")
 
     def _audio(self, pkt):
         seg = self._seg
@@ -1351,20 +1625,29 @@ class PlaybackWorker:
                 f"last picture {pt.fmt_local(pt.from_ms(self.frame_ms)) if self.frame_ms else '-'}")
 
     def _wants(self, meta):
-        """Decoder thread, before a picture is converted: will it be shown? (the output
-        frame rate: grid 10/s, one camera 15/s; 2x / 4x: every key frame)"""
+        """Decoder thread, before a picture is converted: will it be shown? The output
+        frame rate (grid 10/s, one camera 12/s; also smooth 2x / 4x: every ~8th picture
+        at 4x) is kept in FOOTAGE time, so the pictures shown are evenly spaced -- decoding
+        comes in bursts, and a wall-clock limit made the steps uneven (1x: 7.7 shown a
+        second instead of 12, measured). Bursts (catching up after opening) are capped at
+        twice the rate. The fast scan: every key frame."""
         seg = self._seg
         if meta is None or seg is None or meta[0] != seg["epoch"]:
             return False
         width, fps = self.session.output_for(self.tile)
         if width is None:
             return False                                  # not shown right now (another tile is fullscreen)
-        if seg["speed"] != 1:
+        if seg["speed"] != 1 and not seg["smooth"]:
             return True
-        now = time.monotonic()
-        if now - self._last_out < 1.0 / fps - 0.005:
+        rec, now = meta[1], time.monotonic()
+        step = 1000.0 * seg["speed"] / fps                # footage ms between two pictures shown
+        nxt = self._next_out if self._next_epoch == meta[0] else None
+        if nxt is None or not nxt - 4 * step <= rec <= nxt + 4 * step:
+            nxt = rec                                     # a new position / a jump: on from here
+        if rec < nxt - 5 or now - self._last_out < 0.5 / fps:
             return False
-        self._last_out = now
+        self._last_out, self._next_epoch = now, meta[0]
+        self._next_out = nxt + step if rec - nxt < step else rec + step
         return True
 
     def _on_frame(self, frame, meta):
@@ -1372,7 +1655,8 @@ class PlaybackWorker:
         if meta is None:
             return
         epoch, rec_ms, _key = meta
-        if self._seg is None or epoch != self._seg["epoch"]:
+        seg = self._seg
+        if seg is None or epoch != seg["epoch"]:
             return                                        # decoded after a seek: stale
         self.rec_ms = rec_ms
         self.frames_decoded += 1
@@ -1382,8 +1666,19 @@ class PlaybackWorker:
         if frame is None:
             return
         width, _fps = self.session.output_for(self.tile)
-        if width is not None:
+        if width is None:
+            return
+        enc = self._encoder() if seg["smooth"] else None
+        if enc is not None:
+            enc.put(frame, rec_ms, width, epoch)          # the decoder thread decodes on at once
+        else:
             self._emit(frame, rec_ms, width, epoch)
+
+    def _encoder(self):
+        with self._vlock:
+            if self._enc is None and self._running:
+                self._enc = Encoder(self._emit, self.label)
+            return self._enc
 
     def _emit(self, frame, rec_ms, width, epoch):
         """Publish one picture. Called from the decoder threads and (end of recording)
@@ -1408,9 +1703,18 @@ class PlaybackWorker:
             return self.frame, self.frame_ms, self.frame_seq
 
     def view(self):
+        fast = self._speed_now != 1
         return {"state": self.state, "msg": self.msg, "recMs": self.rec_ms, "gap": self.gap,
                 "audio": self.audio_codec if self.has_audio else None,
-                "opens": self.opens, "reconnects": self.reconnects}
+                "opens": self.opens, "reconnects": self.reconnects,
+                "fast": self.fast_mode if fast else None, "fastWhy": self.fast_why if fast else None}
+
+    def diag(self):
+        """Status page / measurements: mode, decoder, pictures a second, backlog."""
+        hw = self._dec.hardware() if self._dec is not None else None
+        return {"speed": self._speed_now, "mode": (self.fast_mode or "scan") if self._speed_now != 1 else "1x",
+                "why": self.fast_why if self._speed_now != 1 else None,
+                "decoder": None if hw is None else ("hardware" if hw else "software"), "fps": self.rates()}
 
 
 # ── sessions ─────────────────────────────────────────────────────────────────────
@@ -1896,9 +2200,16 @@ class PlaybackManager:
                 self._hk.start()
 
     def _housekeeping(self):
+        t_plan = 0.0
         while True:
             time.sleep(0.25)
             now = time.monotonic()
+            if now - t_plan >= 1.0:
+                t_plan = now
+                try:
+                    self._refast()
+                except Exception as e:
+                    HOOK.ev(f"[PLAYBACK] smooth plan error {e!r}")
             for sid, s in list(self.sessions.items()):
                 try:
                     if s.ws is None and s.detached_at and now - s.detached_at > GRACE_S:
@@ -1915,6 +2226,20 @@ class PlaybackManager:
                     if not w._running and w._worker_done.is_set() and now - w.t_started > 60 \
                             and (w.tile.worker is not w or w.session.closed):
                         WORKERS.pop(k, None)
+
+    def _refast(self):
+        """Smooth 2x / 4x follows smooth_plan as cameras start, stop, are enlarged or
+        paged: a playing camera of the other kind than planned changes over (on from where
+        the timeline is; the worker does it at its next packet loop)."""
+        plan = smooth_plan()
+        for w in running_workers():
+            seg = w._seg
+            if seg is None or seg["speed"] == 1 or w._speed_now != w.session.speed or w.state != "PLAYING" \
+                    or w._refast_due or w._smooth_off or w.session.paused:
+                continue
+            if (w in plan) != bool(seg["smooth"]):
+                w._refast_due = "plan"
+                w._cmd_ev.set()
 
     def _tick(self, s):
         if s.paused:
@@ -1968,7 +2293,10 @@ class PlaybackManager:
                              "framesDecoded": w.frames_decoded, "framesSent": w.frames_sent,
                              "opens": w.opens, "reconnects": w.reconnects,
                              "decodeBacklog": w.decode_state()[0], "decodeSkips": w.decode_state()[1],
-                             "slotKey": w.slot_key} for w in ws]}
+                             **w.diag(), "slotKey": w.slot_key} for w in ws],
+                "smooth": {"enabled": SMOOTH_FAST and not HOOK.remote(), "maxX": smooth_max_x(),
+                           "hardwareDecoder": HW_DECODE["ok"],
+                           "usedX": sum(w._speed_now for w in ws if w.fast_mode == "smooth" and w._speed_now != 1)}}
 
 
 MANAGER = PlaybackManager()

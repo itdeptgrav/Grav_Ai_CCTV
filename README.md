@@ -81,6 +81,20 @@ private NVR IPs; otherwise (a hosted/cloud server) it uses `CCTV_PUBLIC_IP` and 
 forwarded ports (`NVR*_PUBLIC_PORT`). The router forwards
 `PUBLIC_IP:10554 -> NVR1:554` and `:20554 -> NVR2:554`.
 
+**NVR addresses change (office DHCP).** NVR2 has moved several times (.44 → .36 →
+.44), and a camera then held its old address — its refusal looked like "NVR login
+failed". On the LAN the server therefore identifies each NVR by its MAC
+(`NVR1_MAC` / `NVR2_MAC`, keep them set), not by "something answers on 554": at
+startup, and while running (`CCTV_NVR_LOCATE_S`, 60 s), an NVR that is unreachable,
+or whose address now answers with another device's MAC, is found again by its MAC
+and video, sound and playback follow it. A refusal from the wrong device is logged
+as such (not "fix the credentials") and lifted once the NVR is found; an NVR whose
+MAC is nowhere on the LAN is logged once ("check its power and cable").
+Off the LAN only the router's port forwarding counts, so the real fix is a **fixed
+address for each NVR** — a DHCP reservation for its MAC in the router (or a static
+IP on the NVR), with the port forwarding pointed at it. `python test_nvr_locate.py`
+covers this (offline).
+
 ## Persistent relay (default, `CCTV_PERSISTENT=1`)
 The server runs 24/7, so it keeps up to the per-NVR cap (6) of camera streams
 HOT even when nobody is watching: cameras being viewed first (fullscreen before
@@ -165,11 +179,13 @@ The header has a `[ Standard | Original ]` switch (also in the fullscreen bar; k
 * The NVR streams carry a G.711 microphone track (NVR1 mu-law, NVR2 A-law, 8 kHz).
   OpenCV (the video path) cannot deliver audio, so a camera being LISTENED to gets its
   own audio-only RTSP session (the NVR sends ~64 kbit/s, no video): one per camera,
-  shared by every listener, never kept in the background. It uses a normal NVR slot:
-  a background stream yields for it, a watched video stream is never stopped for it.
-  If every slot of that NVR holds watched video (e.g. a grid page whose 6 tiles are
-  all on one NVR), the speaker shows "Waiting for NVR capacity" -- the fullscreen
-  view (one video) always leaves room.
+  shared by every listener, never kept in the background. Audio sessions have their
+  own lane next to the video slots: at most `CCTV_AUDIO_MAX_PER_NVR` (2) per NVR, so a
+  grid page whose 6 tiles are all on one NVR still plays a camera's sound (before
+  7 Oct 2026 audio needed one of the 6 video slots and waited there with "Waiting for
+  NVR capacity"). A watched video stream is never stopped for audio.
+  `CCTV_AUDIO_OWN_LANE=0` restores the shared slots (audio then waits while watched
+  video holds every slot of that NVR; a background stream yields for it).
 * The NVRs choose the interleaved RTP channel themselves: an audio-only SETUP asking
   for 0-1 is answered "interleaved=2-3", so the client always reads the channel from
   the NVR's SETUP reply (reading the requested one was the cause of "Audio

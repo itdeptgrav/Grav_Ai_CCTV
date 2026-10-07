@@ -63,6 +63,7 @@ import socket
 import struct
 import hmac
 import hashlib
+import tempfile
 import threading
 import collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -87,6 +88,7 @@ if "rtsp_transport" not in _ffopts:
 import cv2
 import numpy as np
 
+import nvr_config
 from nvr_config import (
     CAMERAS, NVRS, CCTV_SUBNET, NETWORK_CHECK_INTERVAL, NETWORK_TIMEOUT,
     make_url, resolve_nvr_ips, endpoint, remote_mode,
@@ -236,8 +238,8 @@ ORIGINAL_READ_TIMEOUT_MS = _envint("CCTV_ORIGINAL_READ_TIMEOUT_MS", READ_TIMEOUT
 # ── camera audio (FINAL_CCTV_AUDIO_REPORT.txt) ─────────────────────────────────────
 # The NVR streams carry a G.711 microphone track, but OpenCV (the video path) cannot
 # deliver audio, so a camera's audio is its OWN audio-only RTSP session: opened only
-# while someone listens (one per camera, shared by every listener), counted as a
-# normal NVR slot, never kept in the background. Off for every viewer until clicked.
+# while someone listens (one per camera, shared by every listener), never kept in the
+# background. Off for every viewer until clicked.
 AUDIO_ENABLED        = _envflag("CCTV_AUDIO", True)
 AUDIO_LINGER_S       = _envfloat("CCTV_AUDIO_LINGER_S", 10.0)     # kept after the last listener
 # no RTP PACKET this long = reconnect. Default = the video's read timeout: measured on the
@@ -251,6 +253,14 @@ AUDIO_OPEN_TIMEOUT_S = _envfloat("CCTV_AUDIO_OPEN_TIMEOUT_S", 8.0)
 AUDIO_SILENCE_DBFS   = _envfloat("CCTV_AUDIO_SILENCE_DBFS", -60.0)
 AUDIO_SILENCE_S      = _envfloat("CCTV_AUDIO_SILENCE_S", 3.0)
 AUDIO_MAX_PER_NVR    = max(1, _envint("CCTV_AUDIO_MAX_PER_NVR", 2))  # audio sessions per NVR at most
+# The audio sessions have their OWN lane: up to AUDIO_MAX_PER_NVR per NVR NEXT TO the
+# NVR_CAP video slots (an audio-only session is ~64 kbit/s). They used to take one of the
+# video slots, and a viewed video is never stopped for audio -- so on a page with NVR_CAP
+# cameras of one NVR (7 Oct 2026: NVR1 Cam 13 + 17-21, 6/6 slots viewed) no speaker could
+# start ("waiting for NVR capacity") although Cam 17 and Cam 20 send sound. This server
+# then opens at most NVR_CAP + AUDIO_MAX_PER_NVR sessions per NVR (measured the same day:
+# NVR1 served 13+ sessions at once). CCTV_AUDIO_OWN_LANE=0: audio shares the video slots.
+AUDIO_OWN_LANE       = _envflag("CCTV_AUDIO_OWN_LANE", True)
 AUDIO_KEY_BASE       = 2000        # slot key of camera i's audio session = 2000 + i
 
 # NVR slot priority: a free slot goes to the highest waiter. A worker WITH viewers is
@@ -286,6 +296,7 @@ S_OFFLINE    = "Camera offline"
 S_RETRYING   = "Retrying..."
 S_LIVE       = "LIVE"
 S_LOGIN      = "NVR login failed"
+S_WRONG      = "Wrong device at NVR address"     # a 401 from a device that is not this NVR
 
 _LOG_LOCK = threading.Lock()
 
@@ -311,16 +322,58 @@ SETTINGS = CameraSettings(SETTINGS_FILE, CAMERAS, log=ev)
 # pre-flight (and every audio session), remembered across restarts. Per camera key:
 # {"1": track-or-None, "0": track-or-None}; a missing subtype = not checked yet.
 AUDIO_DETECT_FILE = os.path.join(os.path.dirname(os.path.abspath(SETTINGS_FILE)), "audio-detected.json")
-_AUDIO_DETECT = {}
+AUDIO_DETECT_SAVE_S = 5.0          # at most one write per burst of detections, and none left unsaved
+# A camera found WITHOUT an audio track is asked again this often (one DESCRIBE per stream,
+# no media): switching its audio on at the camera / NVR then lights its speaker by itself.
+# Before, "no audio" was only re-learned when that camera's VIDEO reconnected -- a stream
+# kept live for days kept its speaker off. 0 = off.
+AUDIO_RECHECK_S = _envfloat("CCTV_AUDIO_RECHECK_S", 1800.0)
+_AUDIO_CHECKED = {}                # (camera key, subtype) -> time.time() of the last detection (memory only)
+_AUDIO_TRIED = {}                  # ... of the last re-check attempt (an offline camera is not asked every minute)
 _AUDIO_DETECT_LOCK = threading.Lock()
-_AUDIO_DETECT_SAVED = {"t": 0.0, "dirty": False}
+_AUDIO_SAVE_LOCK = threading.Lock()   # ONE writer at a time (see _save_audio_detect)
+_AUDIO_DETECT_SAVED = {"t": 0.0, "dirty": False, "timer": None}
+
+
+def _load_audio_detect():
+    """The detection file -> {camera key: {subtype: track or None}}. Missing: empty (filled
+    for free by the next pre-flights). Damaged: kept for inspection as .corrupt-<time>,
+    never silently dropped, and detection restarts empty."""
+    try:
+        with open(AUDIO_DETECT_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+    except OSError:
+        return {}
+    except ValueError:
+        bad = AUDIO_DETECT_FILE + time.strftime(".corrupt-%Y%m%d-%H%M%S")
+        try:
+            os.replace(AUDIO_DETECT_FILE, bad)
+        except OSError:
+            bad = "(could not be moved aside)"
+        print(f"WARNING: {AUDIO_DETECT_FILE} was not valid JSON -- kept as {bad}; audio is re-detected")
+        return {}
+
+
+_AUDIO_DETECT = _load_audio_detect()
+
+# Which device answers at each NVR's address. An NVR names itself in its login challenge
+# (digest realm "Login to <serial>"). Learned from the first login it ACCEPTS and kept
+# across restarts, it tells a refused password from a DIFFERENT device answering there:
+# on 7 Oct 2026 the router still sent NVR2's port to an address a camera then held
+# ("Surveillance Server"), and the camera's 401 read as "NVR login failed". Only realms
+# are stored, never credentials.
+NVR_ID_FILE = os.path.join(os.path.dirname(os.path.abspath(SETTINGS_FILE)), "nvr-identity.json")
+_NVR_ID = {}
+_NVR_ID_LOCK = threading.Lock()
 try:
-    with open(AUDIO_DETECT_FILE, encoding="utf-8") as _f:
+    with open(NVR_ID_FILE, encoding="utf-8") as _f:
         _d = json.load(_f)
     if isinstance(_d, dict):
-        _AUDIO_DETECT = {k: v for k, v in _d.items() if isinstance(v, dict)}
+        _NVR_ID = {k: v for k, v in _d.items() if k in NVRS and isinstance(v, str) and v}
 except (OSError, ValueError):
     pass
+_WRONG = {}          # nvr -> {"realm", "server", "where", "since", "checked"} while another device answers
 
 
 def _note_audio(index, subtype, info):
@@ -328,32 +381,62 @@ def _note_audio(index, subtype, info):
     k, sub = camera_key(CAMERAS[index]), str(subtype)
     info = None if not info else {x: info.get(x) for x in ("codec", "rate", "channels", "playable")}
     with _AUDIO_DETECT_LOCK:
+        _AUDIO_CHECKED[(k, sub)] = time.time()
         cur = _AUDIO_DETECT.setdefault(k, {})
         if sub in cur and cur[sub] == info:
             return
         cur[sub] = info
         _AUDIO_DETECT_SAVED["dirty"] = True
-        due = time.monotonic() - _AUDIO_DETECT_SAVED["t"] >= 5.0
     ev(f"[AUDIO] Cam {index + 1} {CAMERAS[index]['name']} subtype={subtype}: "
        + (f"audio track {info['codec']} {info['rate']} Hz" if info else "no audio track"))
-    if due:
-        _save_audio_detect()
+    _schedule_audio_save()
+
+
+def _schedule_audio_save():
+    """Save within AUDIO_DETECT_SAVE_S of the last write: one write per burst (new cameras
+    are detected together), and a change in the quiet period is saved too -- it used to
+    wait for some later change, and was lost if none came."""
+    with _AUDIO_DETECT_LOCK:
+        if _AUDIO_DETECT_SAVED["timer"] is not None:
+            return                       # the pending save will write the newest state
+        wait = max(0.0, _AUDIO_DETECT_SAVED["t"] + AUDIO_DETECT_SAVE_S - time.monotonic())
+        t = threading.Timer(wait, _save_audio_detect)
+        t.daemon = True
+        _AUDIO_DETECT_SAVED["timer"] = t
+    t.start()
 
 
 def _save_audio_detect():
-    with _AUDIO_DETECT_LOCK:
-        if not _AUDIO_DETECT_SAVED["dirty"]:
-            return
-        doc = json.dumps(_AUDIO_DETECT, indent=1, sort_keys=True)
-        _AUDIO_DETECT_SAVED["dirty"], _AUDIO_DETECT_SAVED["t"] = False, time.monotonic()
-    try:
-        os.makedirs(os.path.dirname(AUDIO_DETECT_FILE), exist_ok=True)
-        tmp = AUDIO_DETECT_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(doc)
-        os.replace(tmp, AUDIO_DETECT_FILE)
-    except OSError:
-        pass
+    """Write the detection file. One writer at a time, and the snapshot is taken INSIDE
+    that turn, so the newest state always lands last. Before, two detections at the same
+    moment both wrote the same "<file>.tmp" -- interleaved bytes corrupted the file, and an
+    older snapshot could replace a newer one. Each write now uses its own temporary file."""
+    with _AUDIO_SAVE_LOCK:
+        with _AUDIO_DETECT_LOCK:
+            _AUDIO_DETECT_SAVED["timer"] = None
+            if not _AUDIO_DETECT_SAVED["dirty"]:
+                return
+            doc = json.dumps(_AUDIO_DETECT, indent=1, sort_keys=True)
+            _AUDIO_DETECT_SAVED["dirty"], _AUDIO_DETECT_SAVED["t"] = False, time.monotonic()
+        tmp = None
+        try:
+            folder = os.path.dirname(AUDIO_DETECT_FILE)
+            os.makedirs(folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".audio-detected.", suffix=".tmp", dir=folder)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(doc)
+            os.replace(tmp, AUDIO_DETECT_FILE)
+            tmp = None
+        except (OSError, ValueError) as e:
+            with _AUDIO_DETECT_LOCK:
+                _AUDIO_DETECT_SAVED["dirty"] = True      # kept: written with the next detection
+            ev(f"[AUDIO] detection not saved ({e}); kept in memory")
+        finally:
+            if tmp is not None:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 def audio_detected(index):
@@ -378,6 +461,74 @@ def audio_state(index):
     if ov == "on":
         return "available", track
     return det, track
+
+
+def audio_recheck_due(now=None):
+    """(index, subtype) of the streams to ask again: the camera has NO audio track on
+    record (nothing on either stream) and that stream was not checked or tried for
+    AUDIO_RECHECK_S -- or not since this server started."""
+    if AUDIO_RECHECK_S <= 0:
+        return []
+    now = time.time() if now is None else now
+    out = []
+    with _AUDIO_DETECT_LOCK:
+        for i, c in enumerate(CAMERAS):
+            k = camera_key(c)
+            d = _AUDIO_DETECT.get(k, {})
+            if not ("1" in d or "0" in d) or d.get("1") or d.get("0"):
+                continue                          # not checked yet (its first pre-flight will) / has audio
+            for sub in ("1", "0"):
+                if now - max(_AUDIO_CHECKED.get((k, sub), 0.0), _AUDIO_TRIED.get((k, sub), 0.0)) >= AUDIO_RECHECK_S:
+                    out.append((i, int(sub)))
+    return out
+
+
+def _audio_recheck_once(now=None, gap_s=0.5):
+    """One DESCRIBE (no media) per due stream, one at a time through the NVR's pre-flight
+    limit; an NVR that is unreachable, whose login is paused or not confirmed yet is
+    skipped. A track found lights the camera's speaker. -> number of streams asked."""
+    asked = 0
+    for i, sub in audio_recheck_due(now):
+        c = CAMERAS[i]
+        nvr = c["nvr"]
+        h = MONITOR.get(nvr)
+        if (h is not None and h.checked and not h.reachable) or _nvr_auth_paused(nvr) or not _AUTH_OK[nvr]:
+            continue
+        with _AUDIO_DETECT_LOCK:
+            _AUDIO_TRIED[(camera_key(c), str(sub))] = time.time()
+        if not PREFLIGHT_SEM[nvr].acquire(timeout=5.0):
+            continue
+        with _ACTIVE_LOCK:
+            PREFLIGHT_ACTIVE[nvr] += 1
+        pf, res, sdp = None, None, None
+        try:
+            pf = _new_preflight(nvr, c["channel"], lambda: True, subtype=sub)
+            res = pf.run()
+            sdp = getattr(pf, "sdp", None)
+        finally:
+            if pf is not None:
+                pf.close()
+            with _ACTIVE_LOCK:
+                PREFLIGHT_ACTIVE[nvr] -= 1
+            PREFLIGHT_SEM[nvr].release()
+        asked += 1
+        if res == rp.OK and sdp:
+            _note_audio(i, sub, ra.audio_info(sdp))
+        elif res == rp.AUTH_FAIL:
+            _pause_nvr_auth(nvr, pf)
+        time.sleep(gap_s)
+    return asked
+
+
+def _audio_rechecker():
+    while True:
+        time.sleep(60.0)
+        try:
+            _audio_recheck_once()
+        except Exception as e:                    # never let the re-check end
+            ev(f"[AUDIO] re-check error: {e!r}")
+
+
 SETTINGS_MAX_BODY = 64 * 1024
 
 
@@ -390,6 +541,7 @@ _WAIT_PRIO  = {k: {} for k in NVRS}         # nvr -> {camera index: (-priority, 
 _ACTIVE_LOCK = threading.Lock()
 _POOL_WAKE   = threading.Event()            # viewers / slots changed: re-evaluate the pool now
 _AUDIO_ADMITTED = {k: set() for k in NVRS}  # audio workers admitted per NVR (the audio limit)
+_AUDIO_LANE = {k: {} for k in NVRS}         # nvr -> {audio slot key: monotonic acquired} (AUDIO_OWN_LANE)
 
 # ── setup limits ──
 # Global gate around the OpenCV open only (never held while streaming).
@@ -470,12 +622,140 @@ def _nvr_auth_paused(nvr):
     return time.monotonic() < _AUTH_PAUSED_TIL[nvr]
 
 
-def _pause_nvr_auth(nvr):
+def _mask_realm(realm):
+    """'Login to 9bbb...b56b': the NVR's serial is not printed in full."""
+    return re.sub(r"(Login to )(\w{4})\w+(\w{4})", r"\1\2...\3", str(realm or ""))
+
+
+def _learn_identity(nvr, pf):
+    """An ACCEPTED login: remember how this NVR names itself."""
+    realm = getattr(pf, "realm", None)
+    with _NVR_ID_LOCK:
+        if not realm or _NVR_ID.get(nvr) == realm:
+            return
+        _NVR_ID[nvr] = realm
+        try:
+            os.makedirs(os.path.dirname(NVR_ID_FILE), exist_ok=True)
+            with open(NVR_ID_FILE + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(_NVR_ID, f, indent=1)
+            os.replace(NVR_ID_FILE + ".tmp", NVR_ID_FILE)
+        except OSError as e:
+            ev(f"[{nvr.upper()}] identity not saved: {e}")
+    ev(f"[{nvr.upper()}] identity learned: it names itself {_mask_realm(realm)!r}")
+
+
+def _pause_nvr_auth(nvr, pf=None):
+    """A login was refused (RTSP 401 to our credentials). `pf`: the pre-flight that got
+    it, which says who refused -- the NVR, or a different device at its address."""
     _AUTH_OK[nvr] = False
     _AUTH_PAUSED_TIL[nvr] = time.monotonic() + AUTH_PAUSE_S
-    ev(f"[{nvr.upper()}] NVR REJECTED THE CONFIGURED CREDENTIALS -- all {nvr} cameras paused "
+    host, port = endpoint(nvr)
+    realm, server = getattr(pf, "realm", None), getattr(pf, "server", None)
+    known = _NVR_ID.get(nvr)
+    if realm and known:                       # who refused is known: that decides
+        wrong = realm != known
+    else:                                     # else, on the LAN: the device's MAC
+        wrong = not remote_mode() and not nvr_config.is_nvr_at(nvr, NVRS[nvr]["ip"])
+    if wrong:
+        # not the NVR's refusal, so not a password problem: stay paused -- no more logins
+        # are sent to that device -- until the NVR answers at its address again (the
+        # password-free re-check below, or the LAN locator finding it by its MAC)
+        _WRONG[nvr] = {"realm": realm, "server": server, "where": f"{host}:{port}",
+                       "since": time.time(), "checked": time.time()}
+        _LOCATE[nvr].update(wrong=True, at=float("-inf"))
+        who = (f"it names itself {_mask_realm(realm)!r}" + (f" ({server})" if server else "")
+               + (f", {nvr.upper()} names itself {_mask_realm(known)!r}" if known else "")) if realm else "another MAC"
+        ev(f"[{nvr.upper()}] the device at {host}:{port} refused the login and is NOT {nvr.upper()} ({who}). "
+           f"{nvr.upper()}'s address or the router's port forwarding changed -- no more logins are sent there; "
+           f"checking every {NVR_LOCATE_S:.0f}s until {nvr.upper()} answers again.")
+        return
+    who = f" (the device at {host}:{port} names itself {_mask_realm(realm)!r})" if realm else ""
+    ev(f"[{nvr.upper()}] NVR REJECTED THE CONFIGURED CREDENTIALS{who} -- all {nvr} cameras paused "
        f"{AUTH_PAUSE_S:.0f}s to avoid locking the NVR account. Fix {nvr.upper()}_USERNAME/"
        f"{nvr.upper()}_PASSWORD in .env and restart.")
+
+
+def _recheck_wrong_devices():
+    """While a different device answers at an NVR's address, ask every NVR_LOCATE_S --
+    with an UNAUTHENTICATED DESCRIBE, no password -- whether the NVR itself answers there
+    again (router fixed, address back); then its cameras resume."""
+    for nvr, w in list(_WRONG.items()):
+        known = _NVR_ID.get(nvr)
+        if not known or time.time() - w.get("checked", 0.0) < NVR_LOCATE_S:
+            continue
+        w["checked"] = time.time()
+        host, port = endpoint(nvr)
+        realm, _ = rp.identify(host, port, f"rtsp://{host}:{port}/cam/realmonitor?channel=1&subtype=1")
+        if realm == known:
+            _resume_nvr(nvr, f"answers again at {host}:{port} (it names itself {_mask_realm(known)!r})")
+
+
+# ── an NVR that moves (on the CCTV LAN) ─────────────────────────────────────────
+# The NVRs take their address from the office router (DHCP) and NVR2's has changed
+# several times -- its old address then belonged to a camera, whose 401 paused NVR2
+# as "NVR login failed". On the LAN, an NVR the monitor cannot reach, or whose
+# address now answers with another device's MAC, is looked for again by its MAC (at
+# most every NVR_LOCATE_S); video, sound and playback read the address on every
+# connect, so they follow it. Off the LAN (public IP + forwarded ports) the router's
+# port forwarding decides: only a fixed address for the NVR fixes that.
+NVR_LOCATE_S = _envfloat("CCTV_NVR_LOCATE_S", 60.0)
+_LOCATE = {k: {"at": float("-inf"), "missing": False, "wrong": False} for k in NVRS}
+
+
+def locate_nvrs_once():
+    """One pass of the NVR locator (the thread in main() runs it every few seconds)."""
+    _recheck_wrong_devices()                  # either mode: has the NVR come back?
+    if remote_mode():
+        return
+    arp = None
+    for nvr, n in NVRS.items():
+        if not n.get("mac"):
+            continue
+        st = _LOCATE[nvr]
+        h = MONITOR.get(nvr)
+        if not (h is not None and h.checked and not h.reachable):
+            if arp is None:
+                arp = nvr_config.arp_entries()
+            # after a wrong-device refusal only a positive MAC match counts as "back"
+            if nvr_config.is_nvr_at(nvr, n["ip"], arp, strict=st["wrong"]):
+                st["missing"] = False
+                if st["wrong"]:
+                    _resume_nvr(nvr, f"back at {n['ip']} (found by its MAC)")
+                continue
+        if time.monotonic() - st["at"] < NVR_LOCATE_S:
+            continue
+        st["at"] = time.monotonic()
+        moved = nvr_config.relocate(nvr)
+        if moved is None:
+            if not st["missing"]:
+                st["missing"] = True
+                ev(f"[{nvr.upper()}] not on the network (its MAC is nowhere on the LAN) -- check its power and "
+                   f"cable; looking again every {NVR_LOCATE_S:.0f}s")
+            continue
+        st["missing"] = False
+        old, new = moved
+        if old != new or st["wrong"]:
+            _resume_nvr(nvr, (f"moved: {old} -> {new}" if old != new else f"back at {new}") + " (found by its MAC)")
+
+
+def _resume_nvr(nvr, what):
+    _LOCATE[nvr]["wrong"] = False
+    _WRONG.pop(nvr, None)
+    _AUTH_PAUSED_TIL[nvr] = 0.0               # that refusal came from the device that took its old address
+    ev(f"[{nvr.upper()}] {what}; its cameras reconnect there")
+
+
+def _nvr_locator():
+    last_error = None
+    while True:
+        time.sleep(5.0)
+        try:
+            locate_nvrs_once()
+            last_error = None
+        except Exception as e:                    # never let a bad ARP read stop the locator
+            if str(e) != last_error:              # once, not every 5 s
+                last_error = str(e)
+                ev(f"[LOCATE] {e}")
 
 
 def _cap_open_params():
@@ -948,10 +1228,11 @@ class CamStream:
                 PREFLIGHT_SEM[nvr].release()
             if res == rp.OK:
                 _AUTH_OK[nvr] = True
+                _learn_identity(nvr, pf)
                 if getattr(pf, "sdp", None):             # free audio detection
                     _note_audio(self.index, self.subtype, ra.audio_info(pf.sdp))
             elif res == rp.AUTH_FAIL:
-                _pause_nvr_auth(nvr)
+                _pause_nvr_auth(nvr, pf)
             return pf, res
         finally:
             if auth_lock is not None:
@@ -1027,8 +1308,14 @@ class CamStream:
                     self._sleep(gen, 2.0)
                     continue
                 if _nvr_auth_paused(nvr):
-                    self._state(gen, S_LOGIN, "NVR rejected the configured credentials; "
-                                              "paused to avoid an account lockout")
+                    w = _WRONG.get(nvr)
+                    if w:
+                        self._state(gen, S_WRONG, f"the device at {w['where']} is not {nvr.upper()}"
+                                    + (f" (it names itself {_mask_realm(w['realm'])!r})" if w.get("realm") else "")
+                                    + "; no login is sent there until it answers again")
+                    else:
+                        self._state(gen, S_LOGIN, "NVR rejected the configured credentials; "
+                                                  "paused to avoid an account lockout")
                     self._sleep(gen, 5.0)
                     continue
                 if known_dead or fail >= 2:
@@ -1095,8 +1382,8 @@ class CamStream:
         def failed(status, detail, pause, reason, to=None):
             why["r"] = reason
             release()                            # slot first, THEN report / back off
-            self._trans(to or {S_OFFLINE: "OFFLINE", S_NVR_DOWN: "NVR_UNREACHABLE",
-                               S_LOGIN: "LOGIN_FAILED"}.get(status, "RETRYING"), reason, detail)
+            self._trans(to or {S_OFFLINE: "OFFLINE", S_NVR_DOWN: "NVR_UNREACHABLE", S_LOGIN: "LOGIN_FAILED",
+                               S_WRONG: "WRONG_DEVICE"}.get(status, "RETRYING"), reason, detail)
             self._state(gen, status, detail)
             return fail, known_dead, pause
 
@@ -1119,8 +1406,12 @@ class CamStream:
                     return None
                 if res != rp.OK:
                     detail = pf.detail if pf else "NVR paused after a credential failure"
-                    if res == rp.AUTH_FAIL:
-                        return failed(S_LOGIN, detail, 0.0, "PREFLIGHT_AUTH_FAIL")  # loop top shows the pause
+                    if res == rp.AUTH_FAIL:                       # loop top shows the pause
+                        if nvr in _WRONG:
+                            return failed(S_WRONG, f"{detail}, from a device that is not {nvr.upper()}"
+                                          + (f" ({_mask_realm(pf.realm)!r})" if pf and pf.realm else ""),
+                                          0.0, "PREFLIGHT_WRONG_DEVICE")
+                        return failed(S_LOGIN, detail, 0.0, "PREFLIGHT_AUTH_FAIL")
                     fail += 1
                     _note_open_fail(self.slot_key)
                     self._dbg(gen, f"pre-flight {res} after {timing['preflight_ms']} ms")
@@ -1454,8 +1745,8 @@ class CamStream:
             return "NOT_HOT (worker not running: " + (self._stop_reason or "not started") + ")"
         if st == S_WAIT_SLOT:
             return "WAITING_FOR_SLOT"
-        if st in (S_OFFLINE, S_LOGIN):
-            return "SOURCE_OFFLINE" if st == S_OFFLINE else "NVR_LOGIN_FAILED"
+        if st in (S_OFFLINE, S_LOGIN, S_WRONG):
+            return {S_OFFLINE: "SOURCE_OFFLINE", S_LOGIN: "NVR_LOGIN_FAILED"}.get(st, "NVR_WRONG_DEVICE")
         if st == S_NVR_DOWN:
             return "NVR_UNREACHABLE"
         if self.live_since is not None and has_frame:
@@ -1495,7 +1786,7 @@ class CamStream:
             live = self.jpeg_bytes is not None and self._is_live(self.frame_ts, now)
         if live:
             return False
-        return self.fail_streak >= 1 or self.status in (S_OFFLINE, S_NVR_DOWN, S_LOGIN)
+        return self.fail_streak >= 1 or self.status in (S_OFFLINE, S_NVR_DOWN, S_LOGIN, S_WRONG)
 
     def _is_live(self, ts, now):
         """A frame counts as LIVE only if it came from the CURRENT upstream connection
@@ -1576,7 +1867,7 @@ class CamStream:
         """HOT / CONNECTING / RECONNECTING / WARM / COLD / OFFLINE."""
         now = time.monotonic() if now is None else now
         st = self.status
-        if st in (S_OFFLINE, S_NVR_DOWN, S_LOGIN) or (not self._running and self.fail_streak >= 2):
+        if st in (S_OFFLINE, S_NVR_DOWN, S_LOGIN, S_WRONG) or (not self._running and self.fail_streak >= 2):
             return "OFFLINE"
         with self._flock:
             ts = self.frame_ts
@@ -1670,7 +1961,7 @@ _PH_TEXT  = (241, 236, 232)
 _PH_MUTED = (160, 150, 140)
 _PH_WAIT  = (11, 158, 245)                                  # amber: connecting / waiting / retrying
 _PH_BAD   = (68, 68, 239)                                   # red: offline / unreachable / login failed
-_PH_COLOURS = {S_OFFLINE: _PH_BAD, S_NVR_DOWN: _PH_BAD, S_LOGIN: _PH_BAD, S_IDLE: (150, 140, 125)}
+_PH_COLOURS = {S_OFFLINE: _PH_BAD, S_NVR_DOWN: _PH_BAD, S_LOGIN: _PH_BAD, S_WRONG: _PH_BAD, S_IDLE: (150, 140, 125)}
 _PH_BG = None
 
 
@@ -1813,12 +2104,14 @@ def _audio_endpoint(nvr):
 class AudioWorker:
     """Camera audio: ONE audio-only RTSP session per camera, shared by every listener
     (browser WebSocket). Started by the first listener, kept AUDIO_LINGER_S after the
-    last one (a quick re-listen is instant), never kept in the background. It holds a
-    normal NVR slot (key AUDIO_KEY_BASE + index): a free or background slot is used,
-    a viewed video stream is NEVER stopped for it -- if the NVR has no capacity the
-    listener is told "Audio waiting for available NVR capacity". Independent of the
-    video workers: audio failing never touches video, and Standard <-> Original never
-    touches audio (it always reads the audio track of the Standard stream).
+    last one (a quick re-listen is instant), never kept in the background. It runs in
+    the NVR's audio lane (AUDIO_OWN_LANE: at most AUDIO_MAX_PER_NVR sessions per NVR,
+    outside the video slots), so a page full of one NVR's cameras does not keep it from
+    starting; with CCTV_AUDIO_OWN_LANE=0 it holds a normal NVR slot (key
+    AUDIO_KEY_BASE + index) and waits when viewed video holds them all. Either way a
+    viewed video stream is NEVER stopped for it. Independent of the video workers:
+    audio failing never touches video, and Standard <-> Original never touches audio
+    (it always reads the audio track of the Standard stream).
     Attribute / method names match CamStream where the shared slot, pool and status
     code reads them (viewers = listeners)."""
     quality = "audio"
@@ -1866,8 +2159,38 @@ class AudioWorker:
     _current = CamStream._current
     _state = CamStream._state
     _sleep = CamStream._sleep
-    _acquire_slot = CamStream._acquire_slot
+    _shared_slot = CamStream._acquire_slot
     transitions_view = CamStream.transitions_view
+    _lane = None                     # the slot held now: True = audio lane, False = video slot
+
+    def _acquire_slot(self, gen, nvr):
+        """The audio lane: the admission (_quota_ok, at most AUDIO_MAX_PER_NVR) IS the
+        slot -- nothing to wait for, no video slot used. Without it: a video slot, as
+        before (it waits while viewed video holds every slot)."""
+        if not AUDIO_OWN_LANE:
+            ok = self._shared_slot(gen, nvr)
+            self._lane = False if ok else None
+            return ok
+        if not self._current(gen):
+            return False
+        with _ACTIVE_LOCK:
+            _AUDIO_LANE[nvr][self.slot_key] = time.monotonic()
+            n, video = len(_AUDIO_LANE[nvr]), NVR_ACTIVE[nvr]
+        self._lane = True
+        ev(f"[{nvr.upper()}] audio lane {n}/{AUDIO_MAX_PER_NVR} taken by {self.label} viewers={self.viewers} "
+           f"(video slots untouched: {video}/{NVR_CAP[nvr]})")
+        return True
+
+    def _release_slot(self, nvr, reason):
+        lane, self._lane = self._lane, None
+        if lane is False:
+            _slot_release(nvr, self.slot_key, reason)
+        elif lane:
+            with _ACTIVE_LOCK:
+                _AUDIO_LANE[nvr].pop(self.slot_key, None)
+                n = len(_AUDIO_LANE[nvr])
+            ev(f"[{nvr.upper()}] audio lane released by {self.label} reason={reason or 'STOPPED'} "
+               f"-> {n}/{AUDIO_MAX_PER_NVR}")
 
     def _trans(self, to, reason, detail=""):
         self.detail = sanitize_url(detail or "")[:300]
@@ -2090,8 +2413,10 @@ class AudioWorker:
                     continue
                 if _nvr_auth_paused(nvr):
                     if self.vstate != "ERROR":
-                        self._trans("ERROR", "LOGIN_PAUSED", "the NVR rejected the credentials; paused")
-                    self._state(gen, S_LOGIN)
+                        self._trans("ERROR", "WRONG_DEVICE" if nvr in _WRONG else "LOGIN_PAUSED",
+                                    "a different device answers at the NVR's address; paused" if nvr in _WRONG
+                                    else "the NVR rejected the credentials; paused")
+                    self._state(gen, S_WRONG if nvr in _WRONG else S_LOGIN)
                     self._sleep(gen, 5.0)
                     continue
                 if not self._quota_ok(nvr):
@@ -2130,7 +2455,7 @@ class AudioWorker:
         if self.vstate not in ("CONNECTING", "RECONNECTING"):
             self._trans("RECONNECTING" if (self._redial or fail) else "CONNECTING", "RETRY" if fail else "SLOT",
                         "")
-        if not self._acquire_slot(gen, nvr):        # never above the NVR cap
+        if not self._acquire_slot(gen, nvr):        # the audio lane / never above the NVR cap
             return None
         why, detail, had, sess = "STOPPED", "", False, None
         try:
@@ -2225,7 +2550,7 @@ class AudioWorker:
             if sess is not None:
                 sess.close()
                 self._snap(sess)
-            _slot_release(nvr, self.slot_key, why)
+            self._release_slot(nvr, why)
             _POOL_WAKE.set()
         if not self._current(gen):
             return None
@@ -2242,11 +2567,14 @@ class AudioWorker:
         """Credential-free audio state of this camera (status API)."""
         st, track = audio_state(self.index)
         last = self.transitions_view(now, 1)
+        in_lane = self.slot_key in _AUDIO_LANE[self.info["nvr"]]
+        in_video = self.slot_key in owners.get(self.info["nvr"], {})
         return {"available": st, "setting": SETTINGS.audio_override(self.index) or "auto",
                 "codec": self.codec or (track or {}).get("codec"),
                 "rate": self.rate or (track or {}).get("rate"),
                 "state": self.vstate, "detail": self.detail or None, "active": self._running,
-                "listeners": self.viewers, "slotHeld": self.slot_key in owners.get(self.info["nvr"], {}),
+                "listeners": self.viewers, "slotHeld": in_lane or in_video,
+                "lane": "audio" if in_lane else "video" if in_video else None,
                 "priority": self.slot_priority(), "priorityName": self.priority_name(),
                 "lastPacketAgeMs": self.frame_age_ms(), "levelDb": self.level_db, "peakDb": self.peak_db,
                 "silent": self.silent if self.vstate in ("PLAYING", "STALLED") else None,
@@ -2416,8 +2744,10 @@ class PoolManager:
         # between two attempts (it releases its slot during the back-off; were it not
         # counted, a background stream would be started in that slot and stopped again
         # at the retry). Not while it waits for its own per-NVR audio limit. A
-        # lingering one (0 listeners) yields first.
-        aud = [a for a in AUDIO if a.info["nvr"] == nvr and a._running]
+        # lingering one (0 listeners) yields first. In the audio lane (AUDIO_OWN_LANE)
+        # audio needs no video slot at all.
+        aud = [a for a in AUDIO if a.info["nvr"] == nvr and a._running
+               and (not AUDIO_OWN_LANE or a.slot_key in owned)]
         aud_need = [a for a in aud if a.viewers > 0 and (a.slot_key in owned or a.slot_key in queued
                                                           or a.reason != "AUDIO_LIMIT")]
         aud_idle = [a for a in aud if a.viewers == 0 and a.slot_key in owned]
@@ -2461,7 +2791,7 @@ class PoolManager:
             # failures of THIS run (not the "Camera offline" label that a recently
             # failed camera shows while it is being re-checked). An unreachable NVR
             # (reboot, network drop) is not a dead camera: those keep retrying.
-            if (s.fail_streak >= 2 and s.status != S_NVR_DOWN) or s.status == S_LOGIN:
+            if (s.fail_streak >= 2 and s.status != S_NVR_DOWN) or s.status in (S_LOGIN, S_WRONG):
                 n = self.dead_count.get(s.index, 0) + 1
                 self.dead_count[s.index] = n
                 wait_s = min(DEAD_RETRY_S * 2 ** (n - 1), 3600.0)
@@ -2601,12 +2931,19 @@ def system_status():
         waiters = {k: dict(v) for k, v in NVR_WAITERS.items()}
         active = dict(NVR_ACTIVE)
         pf_active = dict(PREFLIGHT_ACTIVE)
+        lane = {k: dict(v) for k, v in _AUDIO_LANE.items()}
     tiers = {s.index: s.tier(now) for s in STREAMS}
     nvrs = {}
     for k in NVRS:
         h = MONITOR.get(k)
         mine = [s for s in STREAMS if s.info["nvr"] == k]
+        host, port = endpoint(k)
+        w = _WRONG.get(k)
         nvrs[k] = {
+            "endpoint": f"{host}:{port}", "endpointMode": "public (router port)" if remote_mode() else "lan",
+            "identity": _mask_realm(_NVR_ID.get(k)) or None,
+            "wrongDevice": ({"where": w["where"], "namesItself": _mask_realm(w["realm"]) if w.get("realm") else None,
+                             "server": w.get("server"), "forS": round(time.time() - w["since"])} if w else None),
             "active": active[k], "max": NVR_CAP[k],
             "hot": sum(tiers[s.index] == "HOT" for s in mine),
             "background": sum(1 for s in mine if s.viewers == 0 and s._bg and s._running),
@@ -2632,6 +2969,12 @@ def system_status():
                         "role": w.role(),
                         "suspectLeak": w.viewers == 0 and not w._bg}
                        for w, t in ((_worker_by_key(key), t) for key, t in sorted(owners[k].items()))],
+            # camera audio sessions in their own lane (not in "slots")
+            "audioLane": {"on": AUDIO_OWN_LANE, "active": len(lane[k]), "max": AUDIO_MAX_PER_NVR,
+                          "sessions": [{"index": a.index, "camera": SETTINGS.display_name(a.index),
+                                        "listeners": a.viewers, "state": a.vstate,
+                                        "heldMs": round((now - t) * 1000)}
+                                       for a, t in ((_worker_by_key(key), t) for key, t in sorted(lane[k].items()))]},
             "preflightActive": pf_active[k], "preflightMax": PREFLIGHT_PER_NVR,
             "reachable": (h.reachable if h is not None and h.checked else None),
             "monitor": (h.label if h is not None else None),
@@ -2664,6 +3007,7 @@ def system_status():
                            "fallback": "Standard, labelled, only while the main stream fails"},
               "audio": {"enabled": AUDIO_ENABLED, "transport": "WebSocket /audio/<index> (G.711 pass-through)",
                         "separateSession": True, "lingerS": AUDIO_LINGER_S, "maxPerNvr": AUDIO_MAX_PER_NVR,
+                        "ownLane": AUDIO_OWN_LANE, "noAudioRecheckS": AUDIO_RECHECK_S,
                         "readTimeoutS": AUDIO_READ_TIMEOUT_S, "readTimeoutCounts": "RTP packets, not sound",
                         "silenceDbfs": AUDIO_SILENCE_DBFS, "silenceS": AUDIO_SILENCE_S,
                         "interleavedChannel": "as assigned by the NVR's SETUP reply"},
@@ -2739,6 +3083,8 @@ def playback_config(pr=None):
             "tzOffsetMin": pbt.NVR_TZ_OFFSET_MIN, "speeds": list(pb.SPEEDS), "maxRangeH": pb.MAX_RANGE_H,
             "retention": pb.retention_view(),     # each NVR's oldest recording = how far back a search goes
             "tilesPerPage": pb.TILES_PER_PAGE, "remote": bool(remote_mode()),
+            # smooth 2x / 4x (every frame) for how many cameras at once; else the fast scan
+            "smooth": {"enabled": bool(pb.SMOOTH_FAST and not remote_mode()), "maxX": pb.smooth_max_x()},
             "limits": {"server": pb.MAX_WORKERS, "perNvr": {k.upper(): pb.per_nvr_max(k) for k in NVRS}},
             "viewer": viewer_view(pr),
             "cameras": [{"index": c["index"], "name": c["displayName"], "technicalName": c["technicalName"],
@@ -3595,10 +3941,11 @@ def confirm_credentials():
                 pf.close()
             if res == rp.OK:
                 _AUTH_OK[nvr] = True
+                _learn_identity(nvr, pf)
                 ev(f"[{nvr.upper()}] credentials confirmed (ch{cam.info['channel']} answered in {pf.ms} ms)")
                 return
             if res == rp.AUTH_FAIL:
-                _pause_nvr_auth(nvr)
+                _pause_nvr_auth(nvr, pf)
                 return
     for nvr in NVRS:
         threading.Thread(target=run, args=(nvr,), daemon=True).start()
@@ -3607,7 +3954,10 @@ def confirm_credentials():
 def main():
     resolve_nvr_ips()
     MONITOR.start()
+    threading.Thread(target=_nvr_locator, daemon=True).start()
     threading.Thread(target=reaper, daemon=True).start()
+    if AUDIO_ENABLED and AUDIO_RECHECK_S > 0:     # "no audio track" cameras asked again now and then
+        threading.Thread(target=_audio_rechecker, name="audio-recheck", daemon=True).start()
     _ensure_housekeeping()                        # stall watchdog + switch bridges
     if PREFLIGHT_ENABLED:
         confirm_credentials()

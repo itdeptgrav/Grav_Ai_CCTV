@@ -9,9 +9,11 @@ RTCP never taken as audio, the masked handshake log; a silent microphone is PLAY
 two listeners share ONE NVR session; a listener leaving; last-listener cleanup after
 the linger; quick re-listen reuses the session; switching camera audio; audio
 reconnect (NVR ends the stream / read timeout) without touching video; video
-unaffected by audio failing; slot accounting (never above the NVR cap, audio waits
-when viewers hold every slot, a background stream yields for it); per-NVR audio
-limit; quality switch never touches audio; NVR refusing audio-only SETUP; the
+unaffected by audio failing; slot accounting (audio in its own lane next to the video
+slots: a page full of one NVR's viewed video still plays sound, video untouched, the
+video cap and the lane limit never exceeded; with CCTV_AUDIO_OWN_LANE=0 the old rule:
+audio waits when viewers hold every slot, a background stream yields for it); per-NVR
+audio limit; quality switch never touches audio; NVR refusing audio-only SETUP; the
 Settings override (on/off); access control; status API fields without credentials;
 the page's audio manager (muted by default, one camera, volume memory, grace).
 
@@ -127,6 +129,7 @@ CH = {i: S[i].info["channel"] for i in range(len(S))}
 
 FAILS = []
 PEAK = {"nvr1": 0, "nvr2": 0}
+LANE_PEAK = {"nvr1": 0, "nvr2": 0}
 _RUN = {"on": True}
 
 
@@ -135,6 +138,7 @@ def _sampler():
         with server._ACTIVE_LOCK:
             for k in server.NVRS:
                 PEAK[k] = max(PEAK[k], server.NVR_ACTIVE[k], len(server.NVR_OWNERS[k]))
+                LANE_PEAK[k] = max(LANE_PEAK[k], len(server._AUDIO_LANE[k]))
         time.sleep(0.002)
 
 
@@ -156,6 +160,11 @@ def wait(cond, timeout=6.0, step=0.02):
 def owners(nvr):
     with server._ACTIVE_LOCK:
         return set(server.NVR_OWNERS[nvr])
+
+
+def lane(nvr):
+    with server._ACTIVE_LOCK:
+        return set(server._AUDIO_LANE[nvr])
 
 
 def q(extra=""):
@@ -286,7 +295,8 @@ def streaming(nvr):
 
 
 def stopped(i, timeout=4.0):
-    return wait(lambda: not A[i]._running and A[i].slot_key not in owners(S[i].info["nvr"])
+    nvr = S[i].info["nvr"]
+    return wait(lambda: not A[i]._running and A[i].slot_key not in owners(nvr) and A[i].slot_key not in lane(nvr)
                 and A[i]._worker_done.is_set(), timeout)
 
 
@@ -377,8 +387,10 @@ def test_one_listener(port):
           and "interleaved=2-3" in FAKE["nvr2"].transports[-1] and rt["framesByChannel"].get("2", 0) >= 5
           and rt["audioRtpPackets"] == rt["framesByChannel"]["2"], rt)
     info = server.stream_info(i)["audio"]
-    check("... it holds an NVR slot (key 2000+index, priority AUDIO) and says so in the status",
-          info["slotHeld"] and info["priorityName"] == "AUDIO" and info["state"] == "PLAYING"
+    check("... it holds a slot in the NVR's AUDIO LANE (key 2000+index, priority AUDIO) -- not one of the video "
+          "slots -- and says so in the status",
+          info["slotHeld"] and info["lane"] == "audio" and A[i].slot_key in lane("nvr2")
+          and A[i].slot_key not in owners("nvr2") and info["priorityName"] == "AUDIO" and info["state"] == "PLAYING"
           and info["codec"] == "PCMA" and info["rate"] == 8000 and info["listeners"] == 1, info)
     gaps = [b[0] - a[0] for a, b in zip(w.packets[3:], w.packets[4:])]
     print(f"      first PLAYING {round((first or t0) - t0, 3)} s after connecting; packet interval "
@@ -559,59 +571,113 @@ def test_no_audio_packets_is_diagnosed(port):
 
 
 def test_slot_accounting(port):
+    """The real site, 7 Oct 2026: a page of NVR1 Cam 13 + 17-21 held all 6 NVR1 video
+    slots (all viewed) and the speakers of Cam 17 / Cam 20 stayed 'waiting for NVR
+    capacity' although both cameras send sound. Audio now has its own lane."""
     cams = NVR1[:6]
     vids = [VideoViewer(port, i) for i in cams]       # 6 viewed tiles fill NVR1 (cap 6)
     wait(lambda: all(S[i].is_live() and S[i].viewers == 1 for i in cams), 8.0)
-    x = NVR1[8]
-    p0 = FAKE["nvr1"].plays.get(CH[x], 0)
+    x = cams[1]                                        # listen to one of the cameras on that page
+    t0 = time.monotonic()
     w = Ws(port, x)
-    ok = wait(lambda: w.state() == "WAITING", 5.0)
-    time.sleep(1.0)
-    check("NVR full of viewed video: audio WAITS ('Audio waiting for available NVR capacity')", ok, w.states)
-    check("... no 7th session: the NVR never saw the audio session; video untouched",
-          FAKE["nvr1"].plays.get(CH[x], 0) == p0 and all(S[i].is_live() for i in cams)
-          and len(owners("nvr1")) <= CAP["nvr1"], (FAKE["nvr1"].plays.get(CH[x], 0) - p0, len(owners("nvr1"))))
-    vids[0].close()                                    # a viewer leaves -> capacity
-    ok = wait(lambda: A[x].vstate == "PLAYING", 8.0)
-    check("... a viewer leaves: audio gets the slot and plays", ok, A[x].vstate)
-    check(f"... per-NVR cap never exceeded (peak {PEAK})", all(PEAK[k] <= CAP[k] for k in server.NVRS), PEAK)
+    ok = wait(lambda: A[x].vstate == "PLAYING" and len(w.packets) >= 3, 6.0)
+    vtr = [(i, e["to"], e["reason"]) for i in cams for e in list(S[i].transitions) if e["t"] >= t0]
+    check("NVR1 full of viewed video (6/6, a page of one NVR's cameras): a camera's sound still PLAYS -- in the "
+          "audio lane, not in a video slot", ok and A[x].slot_key in lane("nvr1") and A[x].slot_key not in owners("nvr1"),
+          (A[x].vstate, w.states[-2:]))
+    check("... video untouched: all 6 still live, no video transition, the video slots still 6/6 (cap)",
+          all(S[i].is_live() for i in cams) and not vtr and len(owners("nvr1")) == CAP["nvr1"],
+          (vtr[:3], len(owners("nvr1"))))
+    y = NVR1[8]
+    w2 = Ws(port, y)
+    ok2 = wait(lambda: A[y].vstate == "PLAYING", 6.0)
+    check(f"... a second camera's sound on the same NVR too (lane 2/{server.AUDIO_MAX_PER_NVR}): this server never "
+          f"opens more than the video cap + the audio limit on an NVR",
+          ok2 and len(lane("nvr1")) == 2
+          and len(owners("nvr1")) + len(lane("nvr1")) <= CAP["nvr1"] + server.AUDIO_MAX_PER_NVR, A[y].vstate)
     w.close()
+    w2.close()
+    stopped(x)
+    stopped(y)
+    server.AUDIO_OWN_LANE = False                      # CCTV_AUDIO_OWN_LANE=0: the old shared slots
+    try:
+        z = NVR1[11]                                   # (a camera no other test listens to)
+        p0 = FAKE["nvr1"].plays.get(CH[z], 0)
+        w = Ws(port, z)
+        ok = wait(lambda: w.state() == "WAITING", 5.0)
+        time.sleep(1.0)
+        check("CCTV_AUDIO_OWN_LANE=0: NVR full of viewed video -> audio WAITS ('Audio waiting for available NVR "
+              "capacity')", ok, w.states)
+        check("... no 7th session: the NVR never saw the audio session; video untouched",
+              FAKE["nvr1"].plays.get(CH[z], 0) == p0 and all(S[i].is_live() for i in cams)
+              and len(owners("nvr1")) <= CAP["nvr1"], (FAKE["nvr1"].plays.get(CH[z], 0) - p0, len(owners("nvr1"))))
+        vids[0].close()                                # a viewer leaves -> capacity
+        ok = wait(lambda: A[z].vstate == "PLAYING", 8.0)
+        check("... a viewer leaves: audio gets that video slot and plays", ok and A[z].slot_key in owners("nvr1"),
+              A[z].vstate)
+        w.close()
+        stopped(z)
+    finally:
+        server.AUDIO_OWN_LANE = True
+    check(f"... video slots never above the per-NVR cap (peak {PEAK}), the audio lane never above its limit "
+          f"(peak {LANE_PEAK})", all(PEAK[k] <= CAP[k] and LANE_PEAK[k] <= server.AUDIO_MAX_PER_NVR
+                                     for k in server.NVRS), (PEAK, LANE_PEAK))
     for v in vids[1:]:
         v.close()
-    stopped(x)
+
+
+def _bg_demotions(nvr, t0):
+    return [(s.index, e["reason"]) for s in S if s.info["nvr"] == nvr
+            for e in list(s.transitions) if e["t"] >= t0 and e["reason"] == "POOL_DEMOTION"]
 
 
 def test_background_yields_for_audio(port):
-    wait(lambda: len([s for s in S if s.info["nvr"] == "nvr2" and s._bg and s._running]) >= 5, 8.0)
-    x = NVR2[10]
-    t0 = time.monotonic()
-    w = Ws(port, x)
-    ok = wait(lambda: A[x].vstate == "PLAYING", 6.0)
-    dt = time.monotonic() - t0
-    demoted = [s for s in S if s.info["nvr"] == "nvr2"
-               and any(e["t"] >= t0 and e["reason"] == "POOL_DEMOTION" for e in list(s.transitions))]
-    check(f"NVR2 full of background streams: one yields at once, audio plays ({dt:.2f} s)",
-          ok and dt < 3.0 and demoted, (ok, round(dt, 2), len(demoted)))
-    check("... cap respected", len(owners("nvr2")) <= CAP["nvr2"], len(owners("nvr2")))
-    w.close()
-    stopped(x)
+    for own_lane, x in ((True, NVR2[10]), (False, NVR2[11])):
+        server.AUDIO_OWN_LANE = own_lane
+        try:
+            wait(lambda: len([s for s in S if s.info["nvr"] == "nvr2" and s._bg and s._running]) >= 5, 8.0)
+            t0 = time.monotonic()
+            w = Ws(port, x)
+            ok = wait(lambda: A[x].vstate == "PLAYING", 6.0)
+            dt = time.monotonic() - t0
+            dem = _bg_demotions("nvr2", t0)
+            if own_lane:
+                check(f"NVR2 full of background streams: audio plays at once in its lane ({dt:.2f} s) -- no "
+                      f"background stream has to yield", ok and dt < 3.0 and not dem, (ok, round(dt, 2), dem))
+            else:
+                check(f"CCTV_AUDIO_OWN_LANE=0: one background stream yields at once, audio plays ({dt:.2f} s)",
+                      ok and dt < 3.0 and dem, (ok, round(dt, 2), len(dem)))
+            check("... video cap respected", len(owners("nvr2")) <= CAP["nvr2"], len(owners("nvr2")))
+            w.close()
+            stopped(x)
+        finally:
+            server.AUDIO_OWN_LANE = True
 
 
 def test_audio_retry_does_not_churn_background(port):
-    wait(lambda: len([s for s in S if s.info["nvr"] == "nvr2" and s._bg and s._running]) >= 5, 8.0)
-    x = NVR2[3]
-    FAKE["nvr2"].behave[CH[x]] = {"no_answer": True}  # every audio attempt fails (the NVR never answers)
-    t0 = time.monotonic()
-    w = Ws(port, x)
-    ok = wait(lambda: A[x].fail_streak >= 3, 20.0)
-    dem = [(s.index, e["reason"]) for s in S if s.info["nvr"] == "nvr2"
-           for e in list(s.transitions) if e["t"] >= t0 and e["reason"] == "POOL_DEMOTION"]
-    check("audio retrying (3 failed attempts) on a full NVR: ONE background stream yields once -- no background "
-          "video started and stopped again at every retry", ok and len(dem) <= 1, (A[x].fail_streak, dem))
-    check("... cap respected meanwhile", len(owners("nvr2")) <= CAP["nvr2"], len(owners("nvr2")))
-    w.close()
-    FAKE["nvr2"].behave.pop(CH[x], None)
-    stopped(x)
+    for own_lane in (True, False):
+        server.AUDIO_OWN_LANE = own_lane
+        try:
+            wait(lambda: len([s for s in S if s.info["nvr"] == "nvr2" and s._bg and s._running]) >= 5, 8.0)
+            x = NVR2[3]
+            FAKE["nvr2"].behave[CH[x]] = {"no_answer": True}  # every audio attempt fails (the NVR never answers)
+            t0 = time.monotonic()
+            w = Ws(port, x)
+            ok = wait(lambda: A[x].fail_streak >= 3, 20.0)
+            dem = _bg_demotions("nvr2", t0)
+            if own_lane:
+                check("audio retrying (3 failed attempts) on a full NVR, audio lane: no background stream is touched",
+                      ok and not dem, (A[x].fail_streak, dem))
+            else:
+                check("CCTV_AUDIO_OWN_LANE=0, audio retrying (3 failed attempts) on a full NVR: ONE background "
+                      "stream yields once -- no background video started and stopped again at every retry",
+                      ok and len(dem) <= 1, (A[x].fail_streak, dem))
+            check("... video cap respected meanwhile", len(owners("nvr2")) <= CAP["nvr2"], len(owners("nvr2")))
+            w.close()
+            FAKE["nvr2"].behave.pop(CH[x], None)
+            stopped(x)
+        finally:
+            server.AUDIO_OWN_LANE = True
 
 
 def test_audio_limit_per_nvr(port):
@@ -716,14 +782,60 @@ def test_status_api(port):
           "DESCRIBE -> 200" in hs and "audio SETUP" in hs and "PLAY" in hs and rt.get("nvrInterleaved") ==
           {"rtp": 2, "rtcp": 3} and rt.get("tcpBytes", 0) > 0 and rt.get("audioRtpPackets", 0) > 0, rt)
     check("... the handshake log masks the NVR address", "127.0.0.1" not in hs and "<nvr>" in hs, hs[:300])
-    slot = [x for x in d["nvrs"]["nvr2"]["slots"] if x["quality"] == "AUDIO"]
-    check("... the NVR slot table lists the audio session (AUDIO, 1 listener)",
-          slot and slot[0]["index"] == i and slot[0]["viewers"] == 1 and slot[0]["priorityName"] == "AUDIO", slot)
+    ln = d["nvrs"]["nvr2"]["audioLane"]
+    sess = [x for x in ln["sessions"] if x["index"] == i]
+    check("... the NVR status lists the audio session in its audio lane (1 listener, PLAYING), not among the "
+          "video slots", ln["on"] and ln["max"] == server.AUDIO_MAX_PER_NVR and sess and sess[0]["listeners"] == 1
+          and sess[0]["state"] == "PLAYING" and not [x for x in d["nvrs"]["nvr2"]["slots"] if x["quality"] == "AUDIO"]
+          and d["config"]["audio"]["ownLane"] is True, ln)
     blob = json.dumps(d) + json.dumps(server.stream_info(i))
     secrets = [x for n in server.NVRS.values() for x in (n["user"], n["pass"]) if x and len(x) >= 4]
     check("... no credentials anywhere in the status", not any(x in blob for x in secrets))
     w.close()
     stopped(i)
+
+
+def test_no_audio_is_asked_again(port):
+    """A camera on record WITHOUT audio is asked again (one DESCRIBE per stream, no media)
+    every CCTV_AUDIO_RECHECK_S: switching its audio on at the camera lights its speaker by
+    itself. Before, "no audio" was only re-learned when its VIDEO reconnected (real case:
+    NVR1 Cam 18/19/21/22/23 have no track until someone enables their audio)."""
+    i = NO_AUDIO
+    server._note_audio(i, 1, None)
+    server._note_audio(i, 0, None)                      # on record: no audio on either stream
+    real = server._new_preflight
+
+    def describe(nvr, channel, alive, subtype=1):         # a real DESCRIBE (to the fake NVR)
+        url = f"rtsp://127.0.0.1:{FAKE[nvr].port}/cam/realmonitor?channel={channel}&subtype={subtype}"
+        return rp.Preflight("127.0.0.1", FAKE[nvr].port, server.NVRS[nvr]["user"], server.NVRS[nvr]["pass"], url,
+                            timeout_s=3.0, alive=alive)
+    server._new_preflight = describe
+    later = lambda: time.time() + server.AUDIO_RECHECK_S + 1          # noqa: E731
+    ui = lambda: {c["index"]: c for c in server.cameras_for_ui()}[i]["audio"]   # noqa: E731
+    try:
+        p0 = plays(i)
+        n = server._audio_recheck_once(now=later(), gap_s=0)
+        check("camera on record without audio: asked again after CCTV_AUDIO_RECHECK_S -- one DESCRIBE per stream, "
+              "no media session; still no track -> still 'unavailable'", n == 2 and plays(i) == p0 and ui() == "unavailable",
+              (n, plays(i) - p0, ui()))
+        check("... not asked again before the interval is over", server._audio_recheck_once(gap_s=0) == 0)
+        FAKE["nvr2"].audio[CH[i]] = "PCMA"                # someone switches the camera's audio on
+        n = server._audio_recheck_once(now=later(), gap_s=0)
+        check("... its audio switched on at the camera: the next re-check finds the track, the speaker lights up "
+              "('available') -- no restart, no video reconnect", n >= 1 and ui() == "available", (n, ui()))
+        w = Ws(port, i)
+        ok = wait(lambda: len(w.packets) >= 3, 6.0)
+        check("... and it plays", ok, A[i].vstate)
+        w.close()
+        stopped(i)
+        check("cameras WITH audio are never re-checked (no extra NVR traffic)",
+              not [x for x in server.audio_recheck_due(now=later()) if S[x[0]].info["nvr"] in ("nvr1", "nvr2")
+                   and server.audio_detected(x[0])[0] == "available"])
+    finally:
+        server._new_preflight = real
+        FAKE["nvr2"].audio[CH[i]] = None
+        server._note_audio(i, 1, None)
+        server._note_audio(i, 0, None)
 
 
 def test_page_audio_manager():

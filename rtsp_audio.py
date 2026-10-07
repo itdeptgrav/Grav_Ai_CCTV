@@ -12,7 +12,8 @@ to, SETs UP ONLY THE AUDIO TRACK (the NVR then sends ~64 kbit/s and no video) an
 reads the RTP packets over the same TCP connection (interleaved). G.711 is passed
 through untouched -- the browser decodes it (a 256-entry table), so nothing is
 transcoded. If an NVR refuses an audio-only SETUP, the video track is set up too
-and its packets are ignored. The server counts this session as a normal NVR slot.
+and its packets are ignored. The server runs this session in its audio lane (at most
+CCTV_AUDIO_MAX_PER_NVR per NVR, next to the video slots; see server.AUDIO_OWN_LANE).
 
 REAL NVR BEHAVIOUR (measured 2026-09-26 on NVR2 channel 8): the NVR does NOT use the
 interleaved channel the client asks for. SETUP of the audio track with

@@ -1,0 +1,157 @@
+GRAV CCTV -- LIVE STABILITY DIAGNOSTIC                                    7 Oct 2026
+Measured 10:00-10:40 on the running system. The office public IP is written 103.39.x.30
+and NVR serials are masked (this repository is public). No credentials anywhere.
+
+==========================================================================================
+SUMMARY -- what actually happens on the page in the screenshots
+==========================================================================================
+The page was the laptop's own CCTV server (http://10.180.158.179:8000, laptop on Wi-Fi
+"pramod", i.e. OUTSIDE the office). From there it reaches the NVRs through the office
+router's forwarded ports on the office internet connection.
+
+  1. NVR2 tiles "NVR login failed": a REAL RTSP 401 -- but from a CAMERA, not from NVR2.
+     The router forwards port 20554 to 192.168.1.36; NVR2 moved to 192.168.1.39 (DHCP), and
+     .36 is now a camera (it answers "Surveillance Server", Server "Rtsp Server
+     2560*1440*25*2048"). The credentials are right: production logs in to NVR2 with them
+     (credentialsConfirmed=True), and on 6 Oct the laptop logged in to NVR2 at .39.
+  2. NVR1 tiles "Connecting... / Retrying... / CACHED": the OFFICE INTERNET CONNECTION was
+     losing most incoming connections and was slow outbound as well, while the laptop's own
+     internet was fine. Same NVR1, same 10 minutes: production (inside the office LAN) had
+     0 stalls / 0 reconnects; the laptop (through the office line) 36 stalls / 28 reconnects.
+  3. A second CCTV server WAS running: production (cctv.grav.in on the Alienware) holds 6/6
+     streams on BOTH NVRs around the clock (persistent relay, no viewers). It is healthy, and
+     it is not what broke the laptop today (the failures are TCP-level, before any NVR
+     answer), but every laptop session comes on top of production's 12.
+
+==========================================================================================
+EVIDENCE
+==========================================================================================
+A. Path test, 60 s, from the laptop (one TCP connect per second, closed at once):
+     internet (1.1.1.1:443)                  60/60 connected, median 91 ms
+     office router -> NVR1 port (10554)      34/60 connected, 26 timed out (>3 s),
+                                             19 more needed a SYN retransmit (~1.1 s)
+   Second test, 40 s, in parallel:
+     router -> NVR1 port 10554               28/40 timed out
+     router -> NVR2's port 20554 (a camera)  27/40 timed out   (same loss: not one device)
+     cctv.grav.in (Cloudflare tunnel, which
+       LEAVES the office on an open link)    39/40 answered, median 1.17 s (normally <0.3 s)
+   Laptop receive rate while holding 5 NVR1 streams: 0.27 Mbit/s in total (5 healthy
+   sub-streams are ~1.5-3 Mbit/s): the streams are starved, they do not fill the line.
+   On 1 Oct the same connect test from the laptop was 12/12 at ~0.1 s.
+
+B. 10-minute stability, 10:19:37 -> 10:29:37 (two status reads per server, nothing added
+   to the line):
+     production, 12 HOT cameras (LAN)  stalls 0, reconnects 0, 9 state changes (all pool
+                                       rotation: POOL_DEMOTION / FIRST_FRAME)
+     laptop, 6 watched NVR1 cameras    stalls 36, reconnects 28, 72 state changes:
+       PREFLIGHT_UNREACHABLE (TCP connect timed out) 25, OPEN_FAILED (8 s) 13,
+       READ_TIMEOUT (no data 8 s) 7, NO_FRAME_AGE ~2.6 s -> STALLED 12, PREFLIGHT_DEAD 4
+
+C. The server's own transition log (laptop, 10:08-10:10), e.g. HR-page camera NVR1 Cam 20:
+     LIVE -> STALLED          NO_FRAME_AGE_2600MS  connection open, waiting for data
+     STALLED -> RECONNECTING  READ_TIMEOUT          no data from the NVR for 8053 ms
+     RECONNECTING -> NVR_UNREACHABLE  PREFLIGHT_UNREACHABLE  TCP connect failed (Timeout)
+     ... -> LIVE              RECONNECTED           14669 ms (open 8053 ms)
+   All watched streams stalled within the same few seconds -- a path stall, not a camera.
+
+==========================================================================================
+1-24
+==========================================================================================
+ 1. Exact reason cameras took too long ..................................... FOUND
+    Every stream open over the lossy office line took ~8 s (open timeout 8000 ms reached),
+    and OpenCV opens run ONE AT A TIME (proven earlier, CONNECT_MAX=1), so they queue:
+    measured startup of the 6 watched cameras -- gate wait 5.4 / 7.2 / 13.3 / 15.3 / 24.0 /
+    47.2 s, totals 14.7 / 19.1 / 23.7 / 26.3 / 35.9 / 58.7 s. On the LAN (production) opens
+    take ~1 s.
+ 2. Exact reason "NVR login failed" ....................................... FOUND
+    RTSP 401 (Digest) from a camera at the forwarded address (see SUMMARY 1). The code
+    called a 401 "NVR login failed" whoever sent it -- a misclassification. FIXED (below).
+ 3. Were the credentials wrong? .............................................. NO
+ 4. Duplicate CCTV servers ............................................... YES -- 2
+      laptop  python server.py :8000 (PID 21020, via the python.exe launcher 21824), one
+              instance; public path; NVR1 2-3/6, NVR2 0/6 (paused)
+      Alienware production (cctv.grav.in), LAN; NVR1 6/6, NVR2 6/6, persistent relay
+    No CMS process runs CCTV code (the CMS backend/frontend were not even running); no
+    PM2, no old test server, no second server.py on the laptop.
+ 5. NVR1 active connections: production 6 + laptop 2-3 (max 3 seen in 3 min sampling)
+ 6. NVR2 active connections: production 6 + laptop 0
+ 7. Slot owners (10:04): production NVR1 -- Corridor office, Sampling Section (RECENT),
+    NVR1 Cam 3, CEO Chamber, Grav Office Outside view 1/2 (BACKGROUND_WARM), all LIVE,
+    viewers 0. Production NVR2 -- Floor 19 Storage, Ironing Section, NVR2 Cam 6/9/10, HR
+    office (RECENT), all LIVE, viewers 0. Laptop NVR1 -- NVR1 Cam 18 and Cam 13,
+    GRID_STANDARD, viewers 1, both STALLED (last frame 6.7 / 6.2 s). No audio, playback or
+    Original worker held a slot on either server.
+ 8. Slot owners after the fix ......................................... NOT TESTED
+    (the fix that matters is on the router / office line; see "What to do")
+ 9. Exact LIVE -> CACHED reason ............................................. FOUND
+    NO_FRAME_AGE (~2.6 s without a frame on an open connection) -> STALLED (cached picture
+    shown) -> READ_TIMEOUT (8 s) -> reconnect; reconnects then hit PREFLIGHT_UNREACHABLE /
+    OPEN_FAILED. Real data gaps of up to 8.2 s (maxFrameGapMs 8107-8184), on every laptop
+    stream at once. Not caused by the UI, by timestamps, or by eviction (no POOL/PREEMPT
+    reason on any watched camera).
+10. Endpoint used: laptop = public (router ports, it was off-site); production = LAN.
+    In the office the laptop uses the LAN automatically (CCTV_ACCESS_MODE=auto + the MAC
+    locator added 6 Oct). /api/status now shows it per NVR ("endpoint", "endpointMode").
+11. Handshake concurrency before/after: unchanged -- pre-flights up to 6 per NVR once the
+    NVR has accepted the credentials (1 at a time before that), OpenCV opens 1 at a time.
+    No NVR refusal (453/503/401 from an NVR) was seen; the failures were TCP connects
+    timing out on the line, which fewer parallel handshakes would not cure. Not changed.
+12. Timeouts before/after: unchanged -- open 8000 ms (production 15000), read 8000 ms,
+    pre-flight 8000 ms, stall after ~2.5 s (cached picture), frame max age 5 s. The gaps
+    measured were real 8 s outages; on the LAN the worst gap is <1 s.
+13. Retry behaviour: unchanged and correct -- slot released BEFORE the back-off,
+    1-2-4-8-16-30 s; a refused login pauses the NVR (no retry storm). New: a refusal from
+    a DIFFERENT device is no longer retried at all; the server checks every 60 s, WITHOUT
+    a password, whether the NVR answers again.
+14. Duplicate workers .................................................... PASS (none)
+    One upstream connection per camera and quality on each server (laptop: 6 watched
+    cameras, <= 6 connections; offline test: many viewers share one worker).
+15. Audio / playback leaks .............. PASS offline (test_audio, test_playback);
+    none active on either server during the measurement. Real-NVR repeat: NOT TESTED.
+16. Quality-switch leaks ................ PASS offline (test_quality). Real: NOT TESTED.
+17. 10-minute 6-camera stability
+      production (LAN), 12 cameras ........................................... PASS
+      laptop over the office line, 6 cameras ......................... FAIL (the line)
+18. Repeated page-switch test (real NVRs) ................................ NOT TESTED
+    offline: test_slots "25 rapid page switches: everything drained" ........... PASS
+19. Hard reload test (real) .............................................. NOT TESTED
+20. Server restart test (real) ............................................ NOT TESTED
+    (it is your process; a restart cannot fix the office line or the router)
+21. Startup time before: 14.7-58.7 s per camera on the laptop (item 1)
+22. Startup time after: NOT TESTED (needs the router / line fixed)
+23. Files changed (grav-cctv, not committed):
+      rtsp_preflight.py    records who sent the login challenge (realm, Server header);
+                           identify(): one DESCRIBE WITHOUT credentials
+      server.py            learns each NVR's identity from an accepted login
+                           (data/nvr-identity.json, realms only); a 401 from a device that
+                           names itself differently = "Wrong device at NVR address" (red),
+                           not "NVR login failed"; no more logins sent there; password-free
+                           re-check every 60 s, cameras resume by themselves; the refusal
+                           message names the device even before anything is learned;
+                           /api/status per NVR: endpoint, endpointMode, identity, wrongDevice
+      test_nvr_identity.py NEW, 16 checks (two fake NVRs, real RTSP digest)
+      (6 Oct: nvr_config.py / server.py MAC locator + 7 new NVR1 cameras, already reported)
+24. Not tested: anything that needs the office line or the router fixed (startup time after,
+    real page-switch / reload / restart / leak repeats); the NVRs' real session limit (the
+    supervised capacity test is still not run); a browser 10-minute run through cctv.grav.in
+    (it would push ~6 MJPEG streams through the congested office upload).
+
+Tests: all offline suites PASS -- test_nvr_identity 16 (new), test_nvr_locate 20, test_access
+104, test_audio 84, test_camera_settings 86, test_lifecycle 11, test_live_stability 44,
+test_playback 132, test_quality 60, test_relay 65, test_slots 59.
+
+==========================================================================================
+WHAT TO DO (cannot be done in code)
+==========================================================================================
+  A. Office router (192.168.1.1):
+       - port forwarding: outside 20554 -> 192.168.1.39:554 (NVR2's current address);
+       - DHCP reservation for both NVRs (NVR1 at .48, NVR2 at .39) so they stop moving.
+  B. Office internet: find what is overloading or breaking the line (router traffic page,
+     ISP, a speed test from inside the office). At 10:00-10:40 most incoming connections
+     were lost and even the outgoing tunnel took ~1.2 s per answer.
+  C. One CCTV server for the NVRs: production (on the LAN) is the stable one. Watching
+     from outside through the laptop pulls every stream across the office line; use
+     cctv.grav.in instead, and run the laptop server against the real NVRs only when
+     production is stopped (or after deciding together on a guard -- see the chat).
+     Production runs the OLD code: the new cameras (NVR1 ch17-23), person-wise access, the
+     NVR auto-find and this fix reach it only after commit + deploy.

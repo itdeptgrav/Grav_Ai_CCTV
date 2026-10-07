@@ -11,6 +11,9 @@ see NVR_PLAYBACK_CAPABILITY_REPORT.txt):
         mixes old and new packets. PLAY without Range after PAUSE resumes in place.
   Scale 2.0 / 4.0 -> fast forward with KEY FRAMES ONLY and no audio; 0.5 is not
         supported (the NVR sends one frame and stops).
+  Speed 2.0 / 4.0 -> EVERY frame (and the audio) sent 2x / 4x faster than real time
+        (~50 / ~100 frames/s; RTP time stays footage time). Speed + Scale together ->
+        1x. Not reading holds the NVR back (TCP) without losing data.
   RTP timestamps (90 kHz video, 8 kHz audio) advance with the recording and JUMP by
         the gap length when playback crosses a recording gap; they continue across
         PAUSE/PLAY. There is no absolute time in the stream (no SEI, no header
@@ -113,14 +116,17 @@ class RtspPlayback(ra.AudioSession):
                   + f", recorded {self.recorded_s} s of the window")
         return self.video
 
-    def play(self, t=None, scale=1.0):
+    def play(self, t=None, scale=1.0, smooth=False):
         """PLAY at NVR-local time `t` (absolute, sent as UTC clock=) or resume (t=None).
+        scale 2 / 4: the fast scan ("Scale": key frames only, no sound) or, smooth,
+        "Speed": every frame (and the sound) delivered 2x / 4x faster. Never both: the
+        NVRs then play 1x. Each PLAY says its own speed (none = 1x; the NVRs keep nothing).
         -> RTP-Info {"v": (seq, rtptime), "a": (...)} of the new position."""
         extra = {}
         if t is not None:
             extra["Range"] = f"clock={pt.rtsp_clock(t)}-"
         if scale and float(scale) != 1.0:
-            extra["Scale"] = f"{float(scale):.1f}"
+            extra["Speed" if smooth else "Scale"] = f"{float(scale):.1f}"
         code, hdrs, _ = self._request("PLAY", self.base, extra, time.monotonic() + self.timeout)
         self._log(f"PLAY {extra or '(resume)'} -> {code}; Range {hdrs.get('range')}")
         if code != 200:
@@ -200,6 +206,11 @@ class Depacketizer:
         self._au = bytearray()
         self._ts = None
         self._key = False
+
+    def reset(self):
+        """A new position: forget the frame the previous position's stream was cut in
+        (else it comes out as a broken first frame -- a hardware decoder then shows nothing)."""
+        self._au, self._ts, self._key = bytearray(), None, False
 
     def _nal(self, nal):
         if not nal:

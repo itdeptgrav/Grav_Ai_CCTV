@@ -1,0 +1,327 @@
+FINAL PLAYBACK UI REDESIGN + SMOOTH 4x REPORT
+=============================================
+Project: D:\GRAV_Project\grav-cctv          Date: 7 Oct 2026
+Scope:   the Playback page (media-player layout) and the 4x lag (measured, fixed).
+Status:  implemented and tested on this laptop. NOT committed, NOT deployed to
+         cctv.grav.in (production still runs the old code) -- see section 13.
+
+
+SHORT VERSION
+-------------
+* The playback page now works like a media player: the video first (one camera large,
+  or a grid that fits the window), the controls directly under it (seek bar with the
+  recorded parts / gaps / day markers, -10 s, play/pause, +10 s, a big clock, 1x/2x/4x,
+  speaker + volume, full screen), per-camera controls on each picture.
+* 4x was choppy because the NVRs were asked for "Scale 4", which makes them send KEY
+  FRAMES ONLY (one picture per 2 s of footage = ~2 pictures a second). Both NVRs also
+  support "Speed 4": EVERY frame, delivered 4x faster. The server now uses it on the
+  office network, decodes every frame on the graphics hardware and shows ~12 evenly
+  spaced pictures a second.
+      browser, real NVR, 4x:  before 1.6 pictures/s (2-4 s of footage between pictures)
+                              after  12.5 pictures/s (0.32-0.36 s between pictures)
+  Result: PASS on the office network (details in section 11). Where smooth is not
+  possible (over the internet, more cameras than the server can decode, a busy CPU) the
+  old mode stays and is labelled "4x fast scan -- reduced frame rate".
+
+
+1. FILES CHANGED (this task)
+----------------------------
+playback_page.py      the Playback page: new layout, styles and page logic (all the
+                      proven WebSocket / audio / seek / paging / permission code kept).
+playback.py           smooth 2x/4x: Speed mode, hardware decoder, pacing, fallback,
+                      smooth budget ("smooth plan"), encoder thread, evenly spaced
+                      pictures (footage-time picking), per-camera mode + rates in status.
+rtsp_playback.py      PLAY with "Speed" (smooth) or "Scale" (fast scan), never both;
+                      Depacketizer.reset() for a clean start at every new position.
+server.py             /api/playback/config tells the page whether smooth is on and how
+                      much ("smooth": {enabled, maxX}). Nothing else.
+fake_nvr.py           the offline fake NVR answers "Speed" like the real NVRs (every
+                      frame faster, with audio; Speed+Scale -> 1x) and can over-send.
+test_playback.py      new tests (smooth/scan, budget, enlarge, remote, fallback, pacing,
+                      page layout, gap UI); updated 2x/4x expectations.
+.env.example          CCTV_PLAYBACK_SMOOTH_FAST / _SMOOTH_MAX_X / _SMOOTH_HW explained.
+test_audio_detect_file.py   (test only) its "wait until saved" helper checked the save
+                      flags only and sometimes read the file while a save was still
+                      writing it -> intermittent failures (2 of 6 runs passed); it now
+                      also waits until no write is in progress (12 of 12 pass). The
+                      server's save code was right and is unchanged.
+FINAL_PLAYBACK_UI_REDESIGN_REPORT.txt   this report.
+(Other uncommitted changes in the working tree come from the earlier tasks and are
+described in their own reports.)
+
+
+2. NEW LAYOUT
+-------------
+Top to bottom:
+  a) App bar (unchanged): GRAV CCTV, Live view / Playback / Settings, sign-out.
+  b) Filter header, ONE compact row on a laptop screen:
+       From [date][time]   To [date][time] | Last 15 min  Last 30 min  Last 1 hour  Today |
+       [camera icon  "Select cameras" / camera name / "3 cameras"  v]      [Search recordings]
+     and one thin line under it: "Times are NVR time (IST) - footage kept: ..." + errors.
+  c) Session line: "7 Oct 2026 - 11:05:00 - 11:40:00 IST - 3 cameras - recordings found
+     for 3" and one chip per camera (green found / amber with gaps / grey no recording /
+     red unavailable).
+  d) THE PLAYER (one dark box): the video area, and the control bar directly under it.
+  e) "Recordings" -- one lane per camera (only when more than one camera is searched).
+The player is sized so that the video AND the controls are visible together without
+scrolling (checked at 1366x820): one camera = the largest 16:9 picture that fits; a
+grid = tiles sized so all rows fit. On phones everything stacks (checked at 375x812).
+
+
+3. TIMELINE IMPROVEMENTS
+------------------------
+* The seek bar sits right under the video, From time at its left end, To time at its
+  right end, time ticks under it.
+* It shows what was RECORDED: blue = at least one selected camera recorded, diagonal
+  stripes = no camera recorded (an unknown recording map -- outside the office -- shows a
+  plain bar, not false stripes).
+* Played part filled in the accent colour, a round playhead knob (grows on hover/focus).
+* Multi-day ranges: a white marker line at every midnight on the seek bar and on every
+  camera lane, with the date ("8 Oct") written under it on the tick row (up to 14 days;
+  longer ranges show dated ticks).
+* Hover: a tip with the date and time under the pointer ("No recording" when nothing was
+  recorded there) and a guide line. Dragging shows the time and moves the clock; the seek
+  happens on release. Keyboard: arrows +-10 s (Shift: 10 min).
+* Recordings lanes: one per camera with its own gaps, a legend (recorded / no recording),
+  the playhead line through all lanes, hover tip + guide line, CLICK a lane to jump there.
+* The clock and the playhead now move smoothly between server updates (at 4x they used
+  to jump 4 s at a time).
+
+
+4. CONTROL BAR (directly under the video)
+-----------------------------------------
+  [|<<] -10 s   [(  ||  )] play/pause (large round)   [>>|] +10 s      (Shift = 10 min)
+  11:20:05        <- big clock (NVR time), with "7 Oct 2026 - IST - 4x" under it
+  [1x][2x][4x]    speed, the active one highlighted; next to it at 2x/4x what the picture
+                  is: "Smooth - every frame - no sound" (green) or "Fast scan -- reduced
+                  frame rate - no sound" (amber), or "1 smooth - 2 fast scan" when mixed
+  speaker + volume slider + audio status text
+  page arrows "Cameras 1-6 of 23" (only with more than 6 cameras)
+  [full screen]   the whole player (video + controls) full screen; F key / Esc
+Keyboard: Space play/pause, Left/Right +-10 s, F full screen, Esc leaves an enlarged camera.
+
+
+5. SINGLE-CAMERA MODE
+---------------------
+* One camera searched -> one large player: 16:9, centred, as large as the window allows
+  with the controls in view; black letterbox sides like a desktop player.
+* Any camera of a grid can be enlarged (expand button on the picture, or double-click
+  the picture) and returns to the grid with the same button / Esc. The server then sends
+  only that camera's pictures, at the large size (as before).
+* Name + NVR/channel + the picture's recorded time sit in a small label at the bottom
+  left; status chips at the top right. While a camera plays normally the chips hide
+  (they show on hover, on any state change and for 5 s after a 2x/4x change) -- checked
+  on the real camera: its own date/time stamp (top right on this camera) stays readable.
+
+
+6. MULTI-CAMERA MODE
+--------------------
+* 2 cameras side by side, 3-4 in 2x2, 5-6 in 3x2 (2 columns under 980 px, 1 column on
+  phones); the grid shrinks to fit the window height so the controls stay in view.
+* Per camera on its picture: speaker (listen to this camera), enlarge, close (stop this
+  camera, frees an NVR playback slot); shown on hover (always on touch screens).
+* The camera being listened to is emphasised (blue ring + glow) and its lane name is
+  highlighted in the Recordings section.
+* Per-camera states as overlays on the picture: opening/seeking spinner, "Waiting for NVR
+  capacity", "Capacity reached" (with how to free one), no recording, gap, ended (play
+  again), stopped (play this camera again), errors (try again).
+
+
+7. AUDIO UI
+-----------
+* Each camera picture has an audio chip: "Audio" (has recorded sound), "Listening",
+  "Audio muted", "Audio at 1x only" (in fast playback), "No recorded audio"; hidden for
+  viewers who may not hear that camera (per-person permissions, unchanged).
+* Control bar: speaker button (listen / mute / unmute) + volume slider (remembered) +
+  status: "Audio available -- click the speaker to listen", "Playing - <camera> - -32 dB",
+  "quiet microphone raised +N dB", "Muted - <camera>", "Paused - <camera>",
+  "Audio plays at 1x only (no sound in fast playback) - <camera>", "Audio available at
+  1x playback", "No recorded audio for these cameras", "Click the speaker to allow sound".
+* One camera at a time, off until clicked (browser rule), quiet microphones raised with
+  a limiter -- the proven audio engine is unchanged.
+
+
+8. SPEED UI
+-----------
+* 1x / 2x / 4x buttons (from the server's list). Tooltips explain smooth vs fast scan.
+* At 2x/4x every camera picture carries a badge: "4x smooth" (green) or "4x fast scan --
+  reduced frame rate" (amber) whose tooltip says WHY: busy (smooth in use by other
+  cameras -- enlarge this one to give it smooth), remote (outside the office network the
+  NVRs send key frames only), behind (this server could not decode every frame fast
+  enough), hidden (another camera is enlarged), off (turned off on this server).
+* The control bar summarises it ("Smooth - every frame - no sound", "Fast scan --
+  reduced frame rate - no sound", "1 smooth - 2 fast scan -- reduced frame rate").
+* No sound above 1x is said in the speed note, the audio status and the audio chips;
+  the sound comes back by itself at 1x (unchanged behaviour).
+
+
+9. GAP UI
+---------
+A recording gap is shown as information about the recording, never as a failure:
+* status chip "No recording here" / "Recording gap" in blue (info), not red;
+* overlay: "No recording at this exact time -- This camera did not record at this
+  moment. Jump to its nearest recording, or let the timeline run on." with
+  [< Previous recording (11:15:58)] [Next recording (11:31:00) >];
+* waiting for the timeline: "No recording until 11:31:00 -- The other cameras play on;
+  this one starts again by itself when its recording does.";
+* a camera with nothing in the range: grey "No recording" chip and "No recording found
+  for this camera and time range. Nothing was recorded by this camera in the time range
+  searched." (it used to be red);
+* the picture's stale time is hidden during a gap; "Recording gap skipped" notes appear
+  as an info toast; gaps are visible as stripes on the seek bar and on each lane.
+Real failures stay red: "Playback connection failed", "NVR unreachable" (with Try again).
+
+
+10. WHAT WAS NOT CHANGED
+------------------------
+* Server-side playback logic other than 2x/4x (session/timeline sync, seek, pause/resume,
+  gaps, NVR1 gap-ends-session handling, multi-day sessions, To-time end, capacity
+  limits 3 server / 2 per NVR, slot priorities, live view untouched by playback).
+* Search API, availability search, retention ("footage kept") rules, audit log.
+* Security: key link / cookies / SSO / per-person permissions (playback + audio per
+  camera), no credentials or RTSP URLs to the browser (test re-checked), names always
+  via textContent.
+* The audio engine (G.711 decode, scheduling, boost + limiter, volume memory).
+* The live page and the settings page.
+Two small changes to 1x (both measured, both covered by the existing 1x tests):
+* The pictures shown are now picked by FOOTAGE time instead of wall-clock time: evenly
+  spaced pictures. Measured on the real NVR at 1x: 7.7 -> 11.0 pictures/s actually shown
+  (the setting is 12), footage step 120 -> 80 ms median.
+* At every new position (seek, speed change, gap) the depacketiser forgets the frame the
+  previous position was cut in; before, that broken half-frame was decoded first after
+  every seek (harmless in software, fatal for the hardware decoder -- see 11.5).
+
+
+11. 4x LAG -- MEASURED, FIXED
+-----------------------------
+11.1 Root cause
+  The NVRs implement RTSP "Scale: 4" as a KEY-FRAME-ONLY fast forward: the camera GOP is
+  2 s (one key frame per 50 frames at 25 fps; measured 20 key frames in 959 frames), so
+  4x showed one picture per 2 s of footage, ~2 pictures a second, sometimes 4 s jumps,
+  and no audio. Nothing in the server could invent the missing frames.
+  The same NVRs ALSO accept RTSP "Speed: 4" (measured, read-only, one session at a time):
+                         NVR2 (CH4)                       NVR1 (CH14)
+     Scale 4.0           2.2 pictures/s, key only, 3.7x   2.3/s, key only, 4.1x, no audio
+     Speed 4.0           96-103 frames/s, every frame,    102-115 frames/s, 4.1-4.6x,
+                         3.8-4.25x, WITH audio            with audio
+     Speed 2.0           52.9 frames/s, 2.1x              50.7 frames/s, 2.0x
+     no header (1x)      25.4 frames/s                    26.2 frames/s
+     Speed + Scale       plays 1x (!) -> never send both  plays 1x
+     not reading 2 s     0 packets lost; the NVR waits    0 lost
+     ONVIF Rate-Control  PLAY refused (500)               -
+  So the limitation was code-side: the app used Scale, and decoding every frame of a
+  2560x1440 H.265 stream ~100 times a second needs more than software decoding.
+
+11.2 Decoder throughput (dev laptop i7-13620H, 16 threads, OpenCV 5.0 / FFmpeg 7.1)
+     software decode only                  147-170 pictures/s   ~2.1 CPU cores
+     hardware (D3D11) decode only          663-687 pictures/s   ~1.05 cores
+     software + 12 shown/s (as served)     96-113 /s  -> at or below the 100/s 4x needs
+     hardware + 12 shown/s (as served)     ~181 /s    -> 1.8x headroom
+     the server's own decoder fed at 100/s: software fell behind (backlog 137 after 8 s,
+     2.2 cores); hardware kept up (792 of 799 decoded, backlog 5, 0.73 cores).
+     Hardware decoder memory over 180 open/decode/close cycles: no steady growth.
+
+11.3 What was built (playback.py, rtsp_playback.py)
+  * Smooth mode: PLAY with "Speed: 2.0/4.0" (never with Scale); every frame decoded by a
+    separate decoder using the graphics hardware when present (software otherwise).
+  * Pacing: the stream is read at exactly 2x/4x (the NVRs send 4.1-4.6x and burst at the
+    start); when it is 0.5 s ahead the worker stops reading for a moment and TCP holds
+    the NVR back -- no data lost (measured), no burst into the decoder.
+  * Intelligent skipping: the ~100 decoded frames/s are all decoded (needed: P-frames),
+    but only the pictures to be shown (12/s single, 10/s grid) are converted and JPEG
+    encoded, chosen at EVEN FOOTAGE STEPS (4x: one per ~0.33 s of footage); encoding
+    runs in its own thread, newest picture only, so decoding never waits.
+    No duplicated pictures and no timing tricks: every picture shown is a real frame
+    with its real recorded time.
+  * Clock: the timeline follows the cameras as before; the page clock and playhead now
+    move smoothly between server updates.
+  * Budget ("smooth plan"): smooth for at most 8x in total when the hardware decoder is
+    seen working (two cameras at 4x, or four at 2x), else 4x (one camera at 4x);
+    CCTV_PLAYBACK_SMOOTH_MAX_X overrides. Priority: the camera shown alone / enlarged,
+    then older sessions, then cameras already smooth (no switching back and forth),
+    then grid order. When the plan changes (a camera stops, is enlarged, ...) the cameras
+    switch over by themselves within ~1 s.
+  * Fallback: if the smooth decoder stays more than 3 s behind (or 3x that before its
+    first picture, or dies), that camera switches to the fast scan for that speed
+    ("behind"); the next speed change tries smooth again.
+  * Over the internet (remote) smooth is not used (~12-14 Mbit/s per camera at 4x):
+    fast scan, labelled "remote". CCTV_PLAYBACK_SMOOTH_FAST=0 restores the old 4x.
+  * Bug found and fixed on the way: the hardware decoder shows NOTHING if its stream does
+    not start cleanly at a key frame (offline: 0 of 399 pictures after a cut-off frame
+    or P-frames first); the server always started a new position with the previous
+    position's cut-off frame. Now the depacketiser is reset at every new position and a
+    smooth decoder starts at a key frame.
+
+11.4 Results (real NVR2 CH4 "Accoutant office", 7 Oct footage, one camera)
+                                   BEFORE (Scale 4,     AFTER (Speed 4, smooth,
+                                   key frames only)     hardware decoder)
+  4x source FPS (from the NVR)     2.0 /s               99.7 /s (every frame)
+  decoded per second               2.0                  99.7
+  sent to the browser per second   2.0                  12.0
+  BROWSER FPS (real Chromium page) 1.6                  12.5
+  footage between pictures         2000 ms (max 4000)   320 ms (max 360), even
+  footage speed shown              3.5-4.0x             4.0-4.1x
+  decoder backlog                  <= 4 pictures        <= 22 (steady ~5)
+  server CPU (whole process)       0.64 cores           1.30 cores
+  Other measured cases:
+    4x smooth, SOFTWARE decoder    100 decoded/s, 11.9 shown/s, 2.76 cores, backlog
+                                   up to 78 -- works here but at its limit
+    2 cameras 4x smooth (hardware) 99 + 94 decoded/s, ~10 shown/s each, 3.17 cores
+    2 cameras, default budget 4x   one smooth (10/s) + one fast scan (2/s), 2.38 cores
+    2x smooth (hardware)           50 decoded/s, 0.88 cores
+    1x (for comparison)            25 decoded/s, 11 shown/s, 1.13 cores
+  (CPU = the test server process incl. its test client; 16 logical CPUs here.)
+
+11.5 NVR-side or code-side?
+  * Choppy 4x itself: code-side (the app asked for the key-frame mode) -> FIXED.
+  * Key frames only in "Scale" mode, no audio at 2x/4x, no 0.5x: NVR-side, unchanged.
+  * Remote (internet) access: smooth would need ~12-14 Mbit/s per camera from the office
+    line (measured lossy on 7 Oct) -> stays fast scan by design.
+  * Sound at 2x/4x: the NVR does send it in Speed mode, but 4x-fast audio is useless;
+    sound stays 1x only (as before).
+
+11.6 Verdict
+  PASS  -- 4x on the office network: every frame decoded, ~12 evenly spaced pictures a
+           second in the browser (was ~1.6-2), for one camera (two with the hardware
+           decoder), with automatic fallback.
+  NOT POSSIBLE (NVR/network limit, labelled "4x fast scan -- reduced frame rate"):
+           over the internet; cameras beyond the smooth budget; a server whose decoder
+           cannot keep up.
+
+
+12. VERIFICATION
+----------------
+* Offline suites (fake NVRs, no real NVR): test_playback.py ALL PASSED (206 s), incl.
+  new: smooth decoder units (key-frame start, catch-up allowed, far behind -> refused,
+  drop), smooth 2x/4x (Speed header, every frame, displayed time = camera time <= 1 s,
+  no audio), two cameras with room for one (smooth + "busy"), enlarge -> the enlarged
+  one smooth / the hidden one "hidden", back to grid without switching back, status
+  fields, remote -> fast scan "remote", decoder behind -> fast scan "behind" and smooth
+  again on the next speed, NVR over-sending 6.4x read at 4.01x with no frame lost, page
+  layout / speed labels / gap UI checks.
+  All 12 offline suites, run one after another after the changes:
+     test_nvr_identity 16, test_nvr_locate 20, test_audio_detect_file 8, test_access 104,
+     test_audio 84, test_camera_settings 86, test_lifecycle 11, test_live_stability 44,
+     test_playback 148, test_quality 60, test_relay 65, test_slots 59 checks -- 0 failed
+     (test_audio_detect_file after its test-only fix, see section 1).
+  (test_stability.py reads the real NVRs and was not run.)
+* Real NVRs (read-only, one or two playback sessions at a time, a private test server on
+  127.0.0.1 with a throwaway key; the user's :8000 server and data/ untouched):
+  mode probes on both NVRs, the before/after table above, and the page in a real
+  browser (before 1.6 / after 12.5 pictures per second).
+* Browser layout checks (offline demo with synthetic pictures + the real camera):
+  1366x820 laptop (everything in view), 2x2 grid, enlarge, gap overlay, phone 375x812.
+
+
+13. NOT DONE / NOTES
+--------------------
+* Not committed and not deployed (cctv.grav.in = the Alienware still runs the old code).
+  On the production host the hardware decoder depends on its graphics hardware/driver
+  and its OpenCV build; it is detected automatically (log line "smooth 2x / 4x decoding:
+  graphics hardware" or "software ..."), and without it the server allows one camera at
+  4x smooth and falls back to fast scan if it cannot keep up. Measure there once after
+  deploying (status page: per camera mode, decoder, pictures per second).
+* This venv has OpenCV 5.0.0 (requirements.txt allows >= 4.8): pin the version that is
+  tested on production, so the decoder behaviour is the same on both machines.
+* Sound at 2x/4x is still not offered (by design).
+* The "fast scan" mode is unchanged (still key frames only) -- it is the NVRs' Scale mode.
