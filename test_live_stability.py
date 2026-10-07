@@ -31,6 +31,8 @@ import threading
 import subprocess
 
 ONDEMAND = "--ondemand" in sys.argv
+os.environ.setdefault("CCTV_ORIGINAL_GRID", "1")   # browser B watches Original in the grid
+os.environ.setdefault("CCTV_POOL_IDLE_S", "0")
 os.environ.update({
     "CCTV_PERSISTENT": "0" if ONDEMAND else "1", "CCTV_PREFLIGHT": "1", "CCTV_NVR_MAX_CONN": "6",
     "CCTV_LOG_EVENTS": os.environ.get("STAB_TEST_LOG", "0"),

@@ -115,6 +115,23 @@ camera's tier (HOT / CONNECTING / WARM / COLD / OFFLINE) and role.
   experiences (first image, first live frame, upstream connections).
 * Details and measurements: `FINAL_CCTV_RELAY_REPORT.txt`.
 
+## Bandwidth (2026-10)
+Measured 2026-10-07: the always-on pool alone pulled ~13 GB/day per NVR with nobody
+watching, and Original grid tiles and remote viewers (through the tunnel) made up most of
+the rest. Defaults now, each with the setting that restores the earlier behaviour:
+
+| Setting | Default | Effect | Old behaviour |
+| --- | --- | --- | --- |
+| `CCTV_POOL_IDLE_S` | `600` | After 10 min without any viewer (live, audio, playback) the pool releases every background stream and starts none (no refresh visits) until the next viewer; that camera connects on demand (cached frame shown meanwhile). | `0` |
+| `CCTV_ORIGINAL_GRID` | `0` | Original is served to the fullscreen view only; a grid tile asking for Original gets Standard. | `1` |
+| `CCTV_REMOTE_FPS` | `4` | Standard frame rate for viewers coming through the Cloudflare tunnel (`Cf-Connecting-Ip` / `Cf-Ray`); LAN viewers keep `CCTV_STREAM_FPS`. | `8` |
+| `CCTV_REMOTE_ORIGINAL_FPS` | `4` | Original frame rate for remote viewers. | `12` |
+| `CCTV_REMOTE_ORIGINAL_MAX_W` | `1280` | Original picture width while every fullscreen viewer of that camera is remote (a LAN fullscreen viewer gets the source size). | `0` |
+
+The page starts in Standard on every load (Original is not remembered), and Original falls
+back to Standard after 5 minutes without input or when the page is hidden.
+`/api/status` -> `pool.idle`, `pool.idleReleaseS`, `pool.bandwidth`. Tests: `python test_bandwidth.py`.
+
 ## Video quality: Standard / Original
 The header has a `[ Standard | Original ]` switch (also in the fullscreen bar; key `Q`).
 

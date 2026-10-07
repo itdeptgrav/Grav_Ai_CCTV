@@ -283,7 +283,7 @@ body.fs{--foot:0px}
     <div class=clock id=clock aria-hidden=true><span class=t></span><span class=d></span></div>
     <button class="icon ghost" id=layoutBtn title="Show one camera per row" aria-label="Show one camera per row"><svg class=ic><use href="#i-rows"/></svg></button>
     <button type=button class=apill id=apill hidden><svg class=ic><use href="#i-vol"/></svg><span class=an></span></button>
-    <div class=qseg role=radiogroup aria-label="Video quality"><button type=button role=radio data-q=standard aria-checked=true title="Standard &ndash; faster, lower bandwidth (Q)"><span class=ql>Standard</span><span class=qs>Std</span></button><button type=button role=radio data-q=original aria-checked=false title="Original &ndash; full camera quality, higher bandwidth (Q)"><span class=ql>Original</span><span class=qs>Orig</span></button></div>
+    <div class=qseg role=radiogroup aria-label="Video quality"><button type=button role=radio data-q=standard aria-checked=true title="Standard &ndash; faster, lower bandwidth (Q)"><span class=ql>Standard</span><span class=qs>Std</span></button><button type=button role=radio data-q=original aria-checked=false title="Original &ndash; full camera quality in the full-screen view (the grid stays Standard), higher bandwidth (Q)"><span class=ql>Original</span><span class=qs>Orig</span></button></div>
     <button class="icon ghost fsb" title="Full screen (F)" aria-label="Full screen" hidden><svg class=ic><use href="#i-max"/></svg></button>
     <a class=btn id=playbackLink href="/playback" title="Recorded footage"><svg class=ic><use href="#i-history"/></svg><span class=lbl>Playback</span></a>
     <a class=btn id=settingsLink href="/settings" title="Rename and re-order cameras"><svg class=ic><use href="#i-sliders"/></svg><span class=lbl>Settings</span></a>
@@ -317,7 +317,7 @@ body.fs{--foot:0px}
     <span class=grow></span>
     <div class=abox id=abox><span class=astat id=astat></span><input id=avol type=range min=0 max=100 step=1 aria-label="Volume" title="Volume"><button class=icon id=abtn title="Listen to this camera (M)" aria-label="Listen to this camera"><svg class=ic><use href="#i-mute"/></svg></button></div>
     <span class=qpill id=qpill></span>
-    <div class=qseg role=radiogroup aria-label="Video quality"><button type=button role=radio data-q=standard aria-checked=true title="Standard &ndash; faster, lower bandwidth (Q)"><span class=ql>Standard</span><span class=qs>Std</span></button><button type=button role=radio data-q=original aria-checked=false title="Original &ndash; full camera quality, higher bandwidth (Q)"><span class=ql>Original</span><span class=qs>Orig</span></button></div>
+    <div class=qseg role=radiogroup aria-label="Video quality"><button type=button role=radio data-q=standard aria-checked=true title="Standard &ndash; faster, lower bandwidth (Q)"><span class=ql>Standard</span><span class=qs>Std</span></button><button type=button role=radio data-q=original aria-checked=false title="Original &ndash; full camera quality in the full-screen view (the grid stays Standard), higher bandwidth (Q)"><span class=ql>Original</span><span class=qs>Orig</span></button></div>
     <span class=vpos id=vpos></span>
     <button class="icon tnav" onclick="step(-1)" title="Previous camera" aria-label="Previous camera"><svg class=ic><use href="#i-left"/></svg></button>
     <button class="icon tnav" onclick="step(1)" title="Next camera" aria-label="Next camera"><svg class=ic><use href="#i-right"/></svg></button>
@@ -350,16 +350,18 @@ document.getElementById('settingsLink').href = '/settings' + q;
 document.getElementById('playbackLink').href = '/playback' + q;
 
 function pages(){ return Math.max(1, Math.ceil(cams.length/PER)); }
-// Video quality, remembered per browser (default Standard -- also for a new browser).
-// Standard = the NVR sub-stream (light, kept HOT by the server); Original = the
-// camera's MAIN stream at its real resolution, only for the cameras on screen.
+// Video quality. Standard = the NVR sub-stream (light, kept HOT by the server);
+// Original = the camera's MAIN stream at its real resolution -- FULLSCREEN ONLY (grid
+// tiles are always Standard: an Original tile is 19-36 Mbps). Every page load starts in
+// Standard (the choice is not remembered), and Original falls back to Standard after
+// ORIG_IDLE_MS without input or when the page is hidden (bandwidth).
 const QKEY = 'cctv-quality';
+try { localStorage.removeItem(QKEY); } catch (e) {}          // a remembered Original from earlier versions
 let quality = 'standard';
-try { if (localStorage.getItem(QKEY) === 'original') quality = 'original'; } catch (e) {}
-const ORIG_GRID_FPS = 6;        // grid tiles in Original: full detail, fewer frames (bandwidth)
+const ORIG_IDLE_MS = 5 * 60 * 1000;
 function addParam(u, kv){ return u + (u.indexOf('?') < 0 ? '?' : '&') + kv; }
 function streamUrl(i){ return '/stream/'+i+q + (quality === 'original' ? (q ? '&' : '?') + 'quality=original' : ''); }
-function cellUrl(i){ return quality === 'original' ? addParam(streamUrl(i), 'fps=' + ORIG_GRID_FPS) : streamUrl(i); }
+function cellUrl(i){ return '/stream/'+i+q; }
 // Cache-busting retry URL. Must work with AND without ?key= (e.g. cookie/SSO access):
 // appending '&_r=' to '/stream/5' would give '/stream/5&_r=..', which the server
 // rejects as a bad camera id, so a retried tile would never recover.
@@ -644,21 +646,26 @@ function setQuality(v){
   v = v === 'original' ? 'original' : 'standard';
   if (v === quality) return;
   quality = v;
-  try { localStorage.setItem(QKEY, v); } catch (e) {}
   renderQuality();
   // Only the src changes: the browser keeps showing the current picture until the
   // new stream's first image arrives, and the server shows the camera's Standard
   // picture (labelled) until its Original frames flow -- no blank tiles.
+  // Grid tiles stay Standard: the choice applies to the fullscreen view.
   if (fullscreen && liveCam){
     cells.forEach(c => c.img.removeAttribute('src'));   // no second stream of this camera
     $('qpill').textContent = '';
     startLive(liveCam);
-  } else {
-    cells.forEach(c => { if (c.idx != null) c.img.src = cellUrl(c.idx); });
   }
 }
 document.querySelectorAll('.qseg button').forEach(b => { b.onclick = () => setQuality(b.dataset.q); });
 renderQuality();
+// Original falls back to Standard when nobody is looking: no input for ORIG_IDLE_MS, or
+// the page hidden (another tab, minimised) -- an open Original view keeps streaming.
+let lastInput = Date.now();
+['pointermove', 'pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(t =>
+  window.addEventListener(t, () => { lastInput = Date.now(); }, { passive: true }));
+setInterval(() => { if (quality === 'original' && Date.now() - lastInput > ORIG_IDLE_MS) setQuality('standard'); }, 30000);
+document.addEventListener('visibilitychange', () => { if (document.hidden && quality === 'original') setQuality('standard'); });
 
 // fullscreen: what is actually on screen (the view has free connections to ask)
 let qpollT = 0;
