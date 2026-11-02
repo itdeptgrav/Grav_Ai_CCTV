@@ -1,0 +1,173 @@
+FINAL DIAGNOSTIC -- NVR1 CH20, CH21, CH22, CH23 "Camera offline"
+=================================================================
+Date: 8 Oct 2026 (tests 16:55-17:20 IST, from the dev laptop on the office LAN)
+Method: READ-ONLY. RTSP DESCRIBE / first-frame tests through NVR1, NVR1's own web API
+(getConfig, recording search, event-log search -- nothing set or changed), ping/ARP
+on the LAN, and the app itself in a real browser (a private server instance on
+127.0.0.1 with a throwaway access key; production and data/ untouched). No camera or
+NVR setting was changed. No credentials appear in this report.
+
+
+VERDICT
+-------
+All four are CAMERA OFFLINE -- the cameras are gone from NVR1 itself, not a software,
+mapping, URL or login problem in the app. NVR1 raised "CAM Offline Alarm" for all four
+at the SAME second, 7 Oct 2026 14:32:17 (NVR clock; NVR1 runs 46 s slow, so ~14:33:03
+real time), and has had no video and recorded nothing from them since (26+ hours).
+
+Camera       | Channel | RTSP connect          | First frame | NVR status                 | Root cause
+-------------|---------|-----------------------|-------------|----------------------------|---------------------------
+NVR1 Cam 20  | CH20    | FAIL (NVR no answer)  | NONE        | OFFLINE since 7 Oct 14:32  | CAMERA OFFLINE
+NVR1 Cam 21  | CH21    | FAIL (NVR no answer)  | NONE        | OFFLINE since 7 Oct 14:32  | CAMERA OFFLINE
+NVR1 Cam 22  | CH22    | FAIL (NVR no answer)  | NONE        | OFFLINE since 7 Oct 14:32  | CAMERA OFFLINE
+NVR1 Cam 23  | CH23    | FAIL (NVR no answer)  | NONE        | OFFLINE since 7 Oct 14:32  | CAMERA OFFLINE
+(reference)
+NVR1 Cam 17  | CH17    | PASS 200, 61 ms       | PASS 1.3 s  | ONLINE, recording now      | working
+NVR1 Cam 18  | CH18    | PASS 200, 51 ms       | PASS 1.4 s  | ONLINE, recording now      | working
+NVR1 Cam 19  | CH19    | PASS 200, 50 ms       | PASS 1.6 s  | ONLINE, recording now      | working
+
+
+1. EXACT CAUSE PER CAMERA (evidence)
+------------------------------------
+Same evidence for all four:
+a) NVR1 event log (its own words):
+     2026-10-07 14:32:17  CAM Offline Alarm  x4 (same second)
+     2026-10-07 14:33:07 - 14:34:30  "Remote Info" for channels 23, 21, 22, 23, 21, 22, 20, 20
+                         (NVR1 trying to reach the cameras)
+   After that: no "online again", no login-failure, no configuration change, no reboot
+   -- checked 14:25-15:10 on 7 Oct and 16:40-17:20 on 8 Oct.
+b) NVR1 recordings (mediaFileFind):
+     CH17, CH18, CH19: recording continuously up to now (8 Oct 17:08)
+     CH20, CH21, CH22, CH23: LAST recording ends 7 Oct 14:32:17 -- nothing since
+   (CH21-23 recordings began 6 Oct 14:50-14:53, i.e. they were installed then.)
+c) RTSP to NVR1 for these channels: NVR1 does not answer DESCRIBE (8 s timeout) on both
+   Standard (subtype 1) and Original (subtype 0) -- this is how this NVR behaves for a
+   channel whose camera is disconnected. The working channels answer in ~50 ms.
+d) The addresses NVR1 uses for them do not answer: 192.168.1.240 (CH20), .241 (CH21),
+   .242 (CH22), .243 (CH23). NOTE: these were not reachable from the laptop yesterday
+   either (a LAN sweep on 7 Oct 12:31, while the cameras still worked, did not see them),
+   so they sit behind a switch that only lets NVR1 talk to them -- the failed ping alone
+   proves nothing; (a) and (b) do.
+e) All four dropped at the SAME second -> one shared cause on the camera side. Most
+   likely the PoE switch / power supply / uplink cable that feeds these four cameras
+   (three of them were installed on 6 Oct). A password change or factory reset is not
+   the cause: NVR1 logged no login failure, and a reset camera would come back at the
+   default 192.168.1.108 -- nothing answers there.
+
+Not the cause (checked):
+- NVR mapping / channel numbering: the app's cameras "NVR1 Cam 20..23" use NVR1
+  channel=20..23 (1-based, as every other camera). NVR1's camera list maps channel 20 ->
+  192.168.1.240 CP-ENC-D41PL3C, 21/22/23 -> .241/.242/.243 CP-UNC-DA21L3C-Q. Not off by
+  one: the neighbouring channels 17-19 (same rule) show the right cameras live, and
+  CH20-23 worked through these exact URLs until 7 Oct 14:32 (recordings exist; on 7 Oct
+  ~14:00 CH20 delivered video and sound to the app).
+- RTSP URL / authentication: same URL form and login as CH17-19, which work; NVR1
+  accepts the app's login (no 401); the log shows no refused login.
+- Channel disabled on NVR1: all four are Enable=true in NVR1's configuration.
+- NVR1 itself: online, same address (192.168.1.48, identity verified by MAC), recording
+  every other channel.
+- Camera IP changed: NVR1 still uses .240-.243 and logged no configuration change. If
+  the cameras had come back at other addresses on the office LAN they would show up:
+  no unknown camera of the CH21-23 model is on the LAN, and the three unclaimed 4 MP
+  cameras that do exist (.34, .36, .40) were already on the LAN weeks before (seen
+  10 Sep), while CH20 still worked at .240 -- so they are not CH20's camera.
+- The app: its "Camera offline" label is correct. In the browser test the app tried
+  every channel repeatedly ("RTSP open failed after ~8 s" each time) while Cam 17 on the
+  same page went live in 14 s.
+
+Our own tests yesterday: the last read-only RTSP session of my tests ended 7 Oct
+14:32:11 (laptop clock), ~52 s before the alarm; it used CH13 (video) and CH17/CH20
+(audio only), never CH21-23, and changed nothing. A read-only RTSP session cannot
+power off cameras or alter NVR1's configuration, and NVR1's log shows no change.
+
+
+2. FILES CHANGED
+----------------
+None in the app -- there is no software, mapping or configuration fault to fix.
+This report is the only new file.
+
+
+3. RTSP TEST RESULT (through NVR1, the app's own URL; credentials masked)
+------------------------------------------------------------------------
+rtsp://<user>:<pass>@192.168.1.48:554/cam/realmonitor?channel=N&subtype=S
+  CH17/18/19  subtype 1: DESCRIBE 200 (H.265), subtype 0: DESCRIBE 200 (H.265)
+  CH20/21/22/23  subtype 1 and 0: no answer within 8 s ("no live video: NVR did not
+               answer DESCRIBE") -- 8 attempts, all the same.
+
+
+4. FIRST-FRAME TEST (OpenCV/FFmpeg, as the app's video worker)
+--------------------------------------------------------------
+  CH17: 1280x720 in 1.31 s (Standard), 1920x1080 in 1.63 s (Original)
+  CH18: 1280x720 in 1.41 s, 1920x1080 in 4.26 s
+  CH19: 1280x720 in 1.57 s, 1920x1080 in 2.71 s
+  CH20, CH21, CH22, CH23: no frame -- the stream does not open (30 s timeout), both streams.
+
+
+5. BROWSER RESULT (real browser, current code, real NVR1)
+---------------------------------------------------------
+  Page 5: NVR1 Cam 13, 17, 18, 19 LIVE (camera clocks show 8 Oct ~17:16);
+          NVR1 Cam 20, 21 "Camera offline".
+  Page 6: NVR1 Cam 22, 23 "Retrying..." then "Camera offline".
+  App log for each of the four: RETRYING -> OFFLINE, reason "RTSP open failed after
+  ~8 s", every attempt.
+  Once the cameras are back on NVR1, the app needs nothing: a watched camera is retried
+  at most every 30 s and goes LIVE by itself.
+
+
+6. WHAT TO DO (on site -- I did not change anything)
+----------------------------------------------------
+1. Check the power and network of these four cameras -- most likely ONE shared item:
+   the PoE switch / power adapter / uplink cable they hang on (the one installed around
+   6 Oct for CH21-23). Look for switch LEDs on those ports.
+2. On NVR1 (Main Menu -> Camera -> Camera List / Remote Device) the four channels show
+   offline; when the cameras get power back at .240-.243 they reconnect by themselves.
+3. If they come back at DIFFERENT addresses, edit those channels on NVR1 to the new
+   addresses (or give the cameras fixed addresses / DHCP reservations).
+4. Then check with the app: the tiles turn LIVE within ~30 s.
+
+
+7. ALSO FOUND (not asked, no action taken)
+------------------------------------------
+- NVR1 channels 1, 2, 15, 16 point to addresses that do not answer (.2, .6, .44, .45)
+  and have no camera connected; these channels are not in the app's camera list.
+  Three 4 MP cameras on the LAN (.34, .36, .40) are claimed by neither NVR -- possibly
+  those channels' cameras at new (DHCP) addresses.
+- NVR1 itself uses DHCP (DhcpEnable=true): a DHCP reservation for its MAC is advisable
+  (as recommended earlier for NVR2).
+
+
+7b. DID THE FOUR CAMERAS CHANGE IP? (checked 8 Oct, follow-up question)
+-----------------------------------------------------------------------
+Searched everything this laptop can see on the office LAN, search requests only:
+  - ping + ARP 192.168.1.1-254, RTSP port 554 sweep 1-254
+  - ONVIF WS-Discovery (3 rounds, 30 devices answered) -- cameras report their model
+  - CP Plus/Dahua discovery (UDP 37810; the legacy UDP 5050 search could not be sent
+    from this laptop -- Windows blocks the port)
+Result:
+  - Nothing answers at 192.168.1.240-.243, and no device answered from another subnet.
+  - CP-UNC-DA21L3C-Q (the CH21-23 model): exactly 3 on the LAN = CH17, CH18, CH19 at
+    .30-.32. The CH21-23 cameras are not on the LAN under any new address.
+  - CP-ENC-D41PL3C (the CH20 model): one UNCLAIMED camera of this model is alive at
+    192.168.1.34 (MAC ...56:a3:61) -- but it has been on the LAN, unclaimed, since at
+    least 10 Sep (it was at .35 then), i.e. also while CH20 worked, so it is not a camera
+    that just moved. A second camera of this model (MAC ...56:a2:5b, on the LAN since
+    September) is GONE since yesterday -- consistent with a camera that lost power.
+  - NVR1 logged no configuration change around the drop (log checked 14:25-15:10).
+Conclusion: no evidence of an IP change; everything points to the four cameras having
+no power / no network since 7 Oct 14:32 (one shared cause). Limitation: the CH21-23
+cameras were not visible from this laptop even while they worked, so the definitive
+check is on site: NVR1 local screen -> Camera -> Registration / Device Search (uses
+CP Plus's own protocol, finds cameras at any address). If they appear there with a
+different IP -> edit those channels to the new IP; if they do not appear -> check
+their power / PoE switch / cables. If you want to test whether the orphan camera at
+.34 is CH20's camera: point NVR1 CH20 at 192.168.1.34 on the NVR (manual change) and
+compare the picture with CH20's recordings from before 7 Oct 14:32.
+
+
+8. NOT TESTED
+-------------
+- Physical inspection of the cameras, their switch, power and cables (needs someone on
+  site) -- this is where the remaining fault is.
+- NVR1's own monitor/web UI was not viewed directly; its API, log and recordings were
+  read instead (same data source).
+- Production (cctv.grav.in) status was not read; the screenshots show it behaves the same.

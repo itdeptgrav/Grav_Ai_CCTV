@@ -99,7 +99,7 @@ input[type=date]:focus,input[type=time]:focus{outline:none;border-color:var(--ac
 .grid.g2{grid-template-columns:repeat(2,1fr);max-width:max(min(100%,720px),calc(var(--h) * 32 / 9 + 8px))}
 .grid.g4{grid-template-columns:repeat(2,1fr);max-width:max(min(100%,720px),calc((var(--h) - 8px) * 16 / 9 + 8px))}
 .grid.g6{grid-template-columns:repeat(3,1fr);max-width:max(min(100%,720px),calc((var(--h) - 8px) * 24 / 9 + 16px))}
-.player:fullscreen .grid{--h:calc(100vh - 150px)}
+.player:fullscreen .grid{--h:calc(100vh - 150px);width:100%}   /* (a flex item there: without a width it shrinks to 0) */
 .player.focus .grid{grid-template-columns:1fr}
 .player.focus .ptile:not(.fo){display:none}
 .ptile{position:relative;border-radius:10px;overflow:hidden;background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.07);
@@ -148,6 +148,27 @@ input[type=date]:focus,input[type=time]:focus{outline:none;border-color:var(--ac
 .pctl button{background:rgba(0,0,0,.62);border-color:rgba(255,255,255,.16);color:#fff}
 .pctl button:hover:not(:disabled){background:rgba(0,0,0,.85);border-color:rgba(255,255,255,.35)}
 .pctl button.on{color:#9cc0ff;border-color:var(--accent)}
+/* the large picture (one camera, or one enlarged): -10 s / play-pause / +10 s in its centre while the mouse moves
+   over it (hidden again after 2.5 s still, or when it leaves), like a desktop video player. They call the same
+   skip / play as the control bar, so gaps, midnight, speed and sound behave exactly as there. */
+.pmid{position:absolute;left:50%;top:50%;z-index:3;display:none;align-items:center;gap:clamp(14px,4cqi,36px);
+  transform:translate(-50%,-50%) scale(.94);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
+.grid.g1 .pmid,.player.focus .ptile.fo .pmid{display:flex}
+.ptile.mid .pmid{opacity:1;transform:translate(-50%,-50%);pointer-events:auto}
+.ptile.midoff .pvid{cursor:none}
+.pmid button{position:relative;display:grid;place-items:center;width:clamp(44px,7cqi,58px);height:clamp(44px,7cqi,58px);padding:0;
+  border-radius:50%;border:1px solid rgba(255,255,255,.18);background:rgba(10,12,16,.46);color:#fff;
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);box-shadow:0 4px 18px rgba(0,0,0,.35);
+  transition:background .15s,border-color .15s,transform .12s}
+.pmid button:hover{background:rgba(10,12,16,.7);border-color:rgba(255,255,255,.42);transform:scale(1.07)}
+.pmid button:active{transform:scale(.95)}
+.pmid button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.pmid .pmplay{width:clamp(56px,9cqi,74px);height:clamp(56px,9cqi,74px);background:rgba(79,140,255,.5);border-color:rgba(156,192,255,.5)}
+.pmid .pmplay:hover{background:rgba(79,140,255,.72)}
+.pmid .ic{width:42%;height:42%}
+.pmid use[href="#i-play"]{fill:currentColor}
+.pmid .pmn{position:absolute;bottom:13%;font:700 9.5px/1 var(--font);letter-spacing:.02em;color:rgba(255,255,255,.85)}
+.pmid .pmb .ic{margin-top:-14%}
 
 /* control bar */
 .controls{padding:8px 14px 12px;background:linear-gradient(#0e121a,#0b0e14);border-top:1px solid var(--border)}
@@ -326,6 +347,11 @@ input[type=date]:focus,input[type=time]:focus{outline:none;border-color:var(--ac
 <div class=ptop><span class=pachip hidden></span><span class=pstat></span></div>
 <span class=pbadge hidden></span>
 <div class=pover></div>
+<div class=pmid>
+<button class=pmb data-d=-1 title="Back 10 s (←)" aria-label="Back 10 seconds"><svg class=ic><use href="#i-skipb"/></svg><span class=pmn>10</span></button>
+<button class=pmplay title="Pause (Space)" aria-label="Pause"><svg class=ic><use href="#i-pause"/></svg></button>
+<button class=pmb data-d=1 title="Forward 10 s (→)" aria-label="Forward 10 seconds"><svg class=ic><use href="#i-skip"/></svg><span class=pmn>10</span></button>
+</div>
 <div class=pinfo><span class=pname><b class=pn></b><span class=pm></span></span><span class=pts hidden></span></div>
 <div class=pctl>
 <button class="icon sm paud" title="Listen to this camera (one camera at a time)" aria-label="Listen"><svg class=ic><use href="#i-mute"/></svg></button>
@@ -553,17 +579,43 @@ function buildTiles(){
     el.querySelector('.pstop').onclick = () => send({op: 'stop', tile: t.id});
     if (n > 1) el.querySelector('.pvid').ondblclick = (ev) => { if (!ev.target.closest('button')) toggleFocus(t.id); };
     el.querySelector('.pfs').hidden = n <= 1;              // one camera is already the large player
+    el.querySelectorAll('.pmb').forEach(b => b.onclick = (ev) => { skip(+b.dataset.d, ev.shiftKey); midShow(el); });
+    el.querySelector('.pmplay').onclick = () => { $('playBtn').click(); midShow(el); };
+    const pv = el.querySelector('.pvid');
+    pv.addEventListener('pointermove', (ev) => { if (ev.pointerType === 'mouse') midShow(el); });
+    pv.addEventListener('pointerdown', (ev) => { if (ev.pointerType !== 'mouse') midShow(el); });   // touch: a tap shows them
+    pv.addEventListener('pointerleave', (ev) => { if (ev.pointerType === 'mouse') midHide(el); });
     el.dataset.id = t.id;
     g.append(el); tileEls[t.id] = {el, cv: el.querySelector('canvas'), over: el.querySelector('.pover'),
       stat: el.querySelector('.pstat'), ts: el.querySelector('.pts'), note: el.querySelector('.pachip'),
       badge: el.querySelector('.pbadge'), pending: null, busy: false};
     renderTile(t);
   });
+  renderMid();
   const fo = $('stage').dataset.fo;
   if (fo != null && !tileEls[fo]) unfocus(); else renderFocus();
   const per = RES.tilesPerPage || 6, pages = Math.ceil(RES.tiles.length / per);
   $('pgnav').hidden = pages <= 1;
   $('pgTx').textContent = 'Cameras ' + (page * per + 1) + '–' + Math.min(RES.tiles.length, page * per + per) + ' of ' + RES.tiles.length;
+}
+// the centre controls of the large picture: shown while the mouse moves over it, hidden after 2.5 s still
+let midTimer = 0;
+function midOk(el){ const t = RES && RES.tiles[el.dataset.id];
+  return !!t && ['PLAYING', 'PAUSED', 'SEEKING'].includes(t.state) && getComputedStyle(el.querySelector('.pmid')).display !== 'none'; }
+function midShow(el){
+  clearTimeout(midTimer);
+  if (!midOk(el)){ midHide(el); return; }
+  el.classList.add('mid'); el.classList.remove('midoff');
+  midTimer = setTimeout(() => { if (el.querySelector('.pmid:hover')) midShow(el); else midHide(el, true); }, 2500);
+}
+function midHide(el, idle){ clearTimeout(midTimer); el.classList.remove('mid');
+  el.classList.toggle('midoff', !!idle && !!document.fullscreenElement); }   // full screen: the cursor hides with them
+function renderMid(){                                       // the play / pause icon follows the control bar's
+  const p = !ST || ST.paused;
+  Object.values(tileEls).forEach(e => { const b = e.el.querySelector('.pmplay');
+    b.querySelector('use').setAttribute('href', p ? '#i-play' : '#i-pause');
+    b.title = (p ? 'Play' : 'Pause') + ' (Space)'; b.setAttribute('aria-label', p ? 'Play' : 'Pause');
+    if (e.el.classList.contains('mid') && !midOk(e.el)) midHide(e.el); });
 }
 $('pgPrev').onclick = () => turnPage(-1);
 $('pgNext').onclick = () => turnPage(1);
@@ -703,7 +755,7 @@ function applyState(m){
   if (seekTarget != null && Math.abs(m.posMs - seekTarget) < 4000) seekTarget = null;
   showTime(shown);
   if (!dragging) updateScrub(shown);
-  renderSpeed(); renderAudio();
+  renderSpeed(); renderAudio(); renderMid();
   document.title = (m.paused ? '❚❚ ' : '▶ ') + 'Playback · GRAV CCTV';
   (m.notes || []).forEach(n => { if (!seenNotes.has(n.t + n.text)){ seenNotes.add(n.t + n.text); toast(RES.tiles[n.tile].name + ': ' + n.text); } });
 }
