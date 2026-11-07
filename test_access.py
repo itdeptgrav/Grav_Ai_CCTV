@@ -167,6 +167,8 @@ class CmsHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
+        if (self.headers.get("User-Agent") or "").startswith("Python-urllib"):   # like Cloudflare in front of the
+            return self._out(403, {"error_code": 1010})                          # real CMS (error 1010)
         if self.headers.get("X-CCTV-Service-Key") != SVC or u.path != "/api/cctv/internal/access":
             return self._out(401, {"success": False})
         sub = qs.get("id", [""])[0]

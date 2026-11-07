@@ -46,6 +46,7 @@ AUDIENCE, ISSUER = "grav-cctv", "grav-cms"
 SKEW_S = 30                   # clock difference tolerated between the two servers
 MAX_TOKEN_LIFE_S = 300        # the CMS mints 90 s tokens; anything longer is refused
 FEATURES = ("live", "audio", "playback")
+USER_AGENT = "GRAV-CCTV/1.0"  # what this site calls itself to the CMS (see _Permissions._fetch)
 
 
 def _env(name, default=""):
@@ -372,8 +373,11 @@ class _Permissions:
         self.fetches += 1
         q = urllib.parse.urlencode({"id": sess.get("sub", ""), "subject": sess.get("subj", ""),
                                     "tv": sess.get("tv", 0), "email": sess.get("em", "")})
+        # A named User-Agent: Cloudflare in front of the CMS backend refuses urllib's default
+        # ("Python-urllib/3.x") with 403 error 1010, which read as "could not be checked" for everyone.
         req = urllib.request.Request(f"{CONFIG.cms_api}/api/cctv/internal/access?{q}",
-                                     headers={"X-CCTV-Service-Key": CONFIG.service_key, "Accept": "application/json"})
+                                     headers={"X-CCTV-Service-Key": CONFIG.service_key, "Accept": "application/json",
+                                              "User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=4.0) as r:
                 d = json.loads(r.read().decode("utf-8"))
