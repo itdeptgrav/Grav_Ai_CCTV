@@ -120,6 +120,11 @@ CAMERAS = [
     {"name": "NVR1 Cam 21",          "nvr": "nvr1", "channel": 21},
     {"name": "NVR1 Cam 22",          "nvr": "nvr1", "channel": 22},
     {"name": "NVR1 Cam 23",          "nvr": "nvr1", "channel": 23},
+    # Added 8 Dec 2026: a channel scan (NVR1 + NVR2, every unmapped channel 1-32) found
+    # NVR1 channels 1 and 2 newly live (both 2560x1440, production floor); every other
+    # unmapped channel stays silent. Appended so existing indices do not move.
+    {"name": "NVR1 Cam 1",           "nvr": "nvr1", "channel": 1},
+    {"name": "NVR1 Cam 2",           "nvr": "nvr1", "channel": 2},
 ]
 
 
@@ -180,9 +185,18 @@ def remote_mode():
 def resolve_nvr_ips(verbose=True):
     """On the CCTV LAN, locate each NVR by MAC (DHCP-safe). Off the LAN (a hosted
     server), use the public IP + forwarded ports and just report reachability."""
+    missing = [k.upper() + "_USERNAME" for k, n in NVRS.items() if not n["user"]]
+    if verbose and missing:
+        print(f"ERROR: {', '.join(missing)} not set (no .env?) -- the NVRs will refuse the login, "
+              f"so no camera video. Copy .env.example to .env and fill in the NVR accounts.")
     if remote_mode():
         if verbose:
-            print(f"Remote mode: using public IP {PUBLIC_IP} + forwarded ports.")
+            print(f"Remote mode: using public IP {PUBLIC_IP or '(NOT SET)'} + forwarded ports.")
+        if verbose and not PUBLIC_IP:
+            # Without it every camera is "NVR unreachable": the page loads, no video.
+            print("ERROR: this server is not on the CCTV LAN and CCTV_PUBLIC_IP is empty -- no camera "
+                  "can be reached. Copy .env.example to .env and set CCTV_PUBLIC_IP, the NVR "
+                  "usernames/passwords (and CCTV_TOKEN), or run it on the office LAN.")
         for key in NVRS:
             host, port = endpoint(key)
             # Over the internet one quick knock can miss (a Wi-Fi stall, a busy NVR)
