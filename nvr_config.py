@@ -125,6 +125,9 @@ CAMERAS = [
     # unmapped channel stays silent. Appended so existing indices do not move.
     {"name": "NVR1 Cam 1",           "nvr": "nvr1", "channel": 1},
     {"name": "NVR1 Cam 2",           "nvr": "nvr1", "channel": 2},
+    # Added 8 Dec 2026: NVR1 channel 16 pointed at 192.168.1.83 (a CP-ENC-T41PL3C on the
+    # LAN that no NVR recorded; ch16's old address .138 had been dead for 45+ days).
+    {"name": "NVR1 Cam 16",          "nvr": "nvr1", "channel": 16},
 ]
 
 
